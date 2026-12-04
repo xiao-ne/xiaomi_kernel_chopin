@@ -357,6 +357,8 @@ endif
 
 ifeq ($(WLAN_DRV_MODULES),1)
 override MODULE_NAME := wlan_drv_gen4m
+# Loaded into a running kernel: its own init has to run.
+ccflags-y += -U MTK_WCN_BUILT_IN_DRIVER -U MTK_WCN_REMOVE_KERNEL_MODULE
 else
 ifeq ($(MODULE_NAME),)
 	MODULE_NAME := wlan_$(shell echo $(strip $(WLAN_CHIP_ID)) | tr A-Z a-z)_$(CONFIG_MTK_COMBO_WIFI_HIF)

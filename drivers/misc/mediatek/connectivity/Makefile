@@ -95,9 +95,14 @@ endif
         endif
 
         ifeq ($(WLAN_DRV_MODULES),1)
-            # Each of these names itself, so connadp's name is not carried
-            # into them.
+            # conninfra stays built in, and the driver with its character
+            # device load into the running kernel, each naming itself. Those
+            # two undo the two flags below, so their own init runs when they
+            # are loaded rather than never.
             MODULE_NAME :=
+            subdir-ccflags-y += -D MTK_WCN_REMOVE_KERNEL_MODULE
+            subdir-ccflags-y += -D MTK_WCN_BUILT_IN_DRIVER
+            obj-y += $(PATH_TO_WMT_DRV)/
             obj-m += $(PATH_TO_WLAN_CHR_DRV)/
             obj-m += $(PATH_TO_WLAN_DRV)/
         else

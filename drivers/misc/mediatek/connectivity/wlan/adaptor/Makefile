@@ -49,6 +49,11 @@ ccflags-y += -D MTK_WCN_WMT_STP_EXP_SYMBOL_ABSTRACT
 ccflags-y += -D CREATE_NODE_DYNAMIC=1
 
 override MODULE_NAME := wmt_chrdev_wifi
+
+ifeq ($(WLAN_DRV_MODULES),1)
+# Loaded into a running kernel: its own init has to run.
+ccflags-y += -U MTK_WCN_BUILT_IN_DRIVER -U MTK_WCN_REMOVE_KERNEL_MODULE
+endif
 ifeq ($(CONFIG_WLAN_DRV_BUILD_IN),y)
 obj-y += $(MODULE_NAME).o
 else
