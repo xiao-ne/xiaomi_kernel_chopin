@@ -403,15 +403,14 @@ fi
 
 # Generate the BTF type information of the vmlinux image, if requested.
 # The resulting blob is linked into vmlinux and exported to user space
-# at /sys/kernel/btf/vmlinux.  A failure here is not fatal: the build
-# simply continues without BTF.
+# at /sys/kernel/btf/vmlinux.  When CONFIG_DEBUG_INFO_BTF=y, a failure
+# is fatal: an image without BTF breaks Android 17 bpfloader/netd.
 btf_vmlinux_bin_o=""
 if [ -n "${CONFIG_DEBUG_INFO_BTF}" ]; then
 	btf_vmlinux_bin_o=.btf.vmlinux.bin.o
 	if ! gen_btf ${btf_vmlinux_bin_o}; then
-		echo >&2 "Warning: failed to generate BTF for vmlinux, continuing without BTF"
-		rm -f ${btf_vmlinux_bin_o}
-		btf_vmlinux_bin_o=""
+		echo >&2 "ERROR: failed to generate BTF for vmlinux"
+		exit 1
 	fi
 fi
 

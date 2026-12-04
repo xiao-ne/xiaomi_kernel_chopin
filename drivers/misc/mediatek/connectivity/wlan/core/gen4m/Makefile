@@ -355,8 +355,12 @@ else
     ccflags-y += -DCFG_TC1_FEATURE=0
 endif
 
+ifeq ($(WLAN_DRV_MODULES),1)
+override MODULE_NAME := wlan_drv_gen4m
+else
 ifeq ($(MODULE_NAME),)
 	MODULE_NAME := wlan_$(shell echo $(strip $(WLAN_CHIP_ID)) | tr A-Z a-z)_$(CONFIG_MTK_COMBO_WIFI_HIF)
+endif
 endif
 
 ccflags-y += -DDBG=0

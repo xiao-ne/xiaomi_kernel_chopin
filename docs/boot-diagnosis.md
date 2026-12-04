@@ -20,16 +20,16 @@
 
 **原因**：任意 Oops 都会在 1 秒内重启，pstore 往未来不及写，表现为「几乎开不了机、也无日志」。
 
-### 2. 打包默认不注入 EROFS fstab（build.sh）
+### 2. 默认生成 universal fstab（build.sh）
 
-- 新增环境变量 `ENABLE_EROFS_FSTAB`，**默认 `0`**。
-- `=1` 时才往 `first_stage_ramdisk/fstab.*` 插 erofs 行。
-- **原因**：Android 13 若 system/vendor 仍是 ext4，强插 `erofs` 且无 `nofail` 会导致 first_stage 挂载失败 → 循环重启。
+- `ENABLE_EROFS_FSTAB=1`（默认）：插 erofs 行，所有 erofs 条目带 `nofail`，后面保留同挂载点的 ext4 行。
+- `ENABLE_EROFS_FSTAB=0`：只保留原 ext4 fstab，用于诊断。
+- **回退依据**：AOSP 13 的 `fs_mgr_mount_all()` 会按连续的同挂载点 fstab 条目调用 `mount_with_alternatives()`；erofs 不存在时继续尝试 ext4。
 
-EROFS ROM 需要时：
+生成 universal：
 
 ```bash
-ENABLE_EROFS_FSTAB=1 bash build.sh
+ENABLE_EROFS_FSTAB=1 bash build.sh   # boot-universal-*.img
 ```
 
 ### 3. 关闭 AEE IPANIC（defconfig + build.sh）
@@ -81,22 +81,32 @@ printf '\n1\n' | bash build.sh
 MTK 的 `androidboot.*` 由 bootloader 在 cmdline 传入，镜像里根本不存在这些字符串，
 旧判据对任何包都返回假（结果是要么 abort，要么被迫 `FORCE_BASE_IMG=1` 绕过唯一校验）。
 
-现在改为**解包后看 ramdisk**：
+现在改为**先确认 boot image 能解包且包含 ramdisk**：
 
 ```bash
 magiskboot unpack <img>
-zcat -f ramdisk.cpio | strings -a
-# 出现 ro.build.type=user 或 ro.debuggable=0 → 判为原厂 user 包，拒绝
+test -s ramdisk.cpio
 ```
 
-`boot/boot.img` 当前就是原厂 user 包（`ro.build.type=user`、`ro.debuggable=0`），
-所以 `./build.sh pack` 会直接 abort。要打包必须：
+如果 ramdisk 里出现 `ro.build.type=user` 或 `ro.debuggable=0`，会进入 **stock 适配模式**：
+补 AVB 公钥、按开关决定是否补 erofs fstab，并修补 `androidboot.selinux=enforcing`。
+原厂 user 包不再被直接拒绝，`boot/boot.img` 可以直接作为底包。
+
+也可以指定其他底包：
 
 ```bash
-export BASE_IMG=/path/to/eng-or-userdebug-boot.img   # ramdisk 里 ro.debuggable=1
+export BASE_IMG=/path/to/boot.img
 ```
 
-`FORCE_BASE_IMG=1` 只用于已经确认能开机的底包，别拿它绕过这条检查。
+`FORCE_BASE_IMG=1` 只用于已经确认能开机的底包，普通打包不需要。
+
+修复后的默认打包生成一个 universal 镜像：
+
+```bash
+CHOPIN_NONINTERACTIVE=1 CHOPIN_MODE=3 ENABLE_EROFS_FSTAB=1 bash build.sh  # boot-universal-*.img
+```
+
+需要仅 ext4 的诊断包时设为 `ENABLE_EROFS_FSTAB=0`。
 
 ## 相关文档 / 笔记
 

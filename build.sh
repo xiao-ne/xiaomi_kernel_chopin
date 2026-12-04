@@ -14,8 +14,16 @@ RELEASE_DIR="$KERNEL_DIR/release"
 CROSS_COMPILE_PATH="aarch64-linux-gnu-"
 CROSS_COMPILE_ARM32_PATH="arm-linux-gnueabi-"
 
-KERNEL_VERSION="Clang13"
-CLANG_VERSION="13"
+KERNEL_VERSION="Clang14"
+CLANG_VERSION="14"
+
+# 0 = keep the stock ext4 fstab, 1 = universal fstab (erofs first + ext4 fallback).
+ENABLE_EROFS_FSTAB="${ENABLE_EROFS_FSTAB:-1}"
+case "$ENABLE_EROFS_FSTAB" in
+    0) EROFS_TAG="ext4" ;;
+    1) EROFS_TAG="universal" ;;
+    *) echo "ENABLE_EROFS_FSTAB must be 0 or 1" >&2; exit 2 ;;
+esac
 
 # ==================== 工具函数 ====================
 abort() { echo "❌ $1"; exit 1; }
@@ -59,10 +67,6 @@ build_kernel() {
         make O=out olddefconfig 2>/dev/null
     fi
 
-    # ========== BPF 兼容性配置 ==========
-    # CONFIG_BPF_EVENTS 已在 kernel/trace/Kconfig 中设为 default n
-    # 避免 __string() 宏与 BPF probe 展开不匹配导致编译失败
-
     # ========== 修复缺失的源文件配置 ==========
     # 禁用没有源文件的驱动配置
     local config="out/.config"
@@ -71,7 +75,39 @@ build_kernel() {
         sed -i 's/^CONFIG_COMMON_CLK_MT8183=y/# CONFIG_COMMON_CLK_MT8183 is not set/' "$config"
         sed -i 's/^CONFIG_PINCTRL_MT8183=y/# CONFIG_PINCTRL_MT8183 is not set/' "$config"
         sed -i 's/^CONFIG_MTK_AEE_IPANIC=y/# CONFIG_MTK_AEE_IPANIC is not set/' "$config"
-        echo "  缺失源文件配置已禁用"
+        sed -i 's/^CONFIG_PANIC_ON_OOPS=y/# CONFIG_PANIC_ON_OOPS is not set/' "$config"
+        sed -i 's/^CONFIG_PANIC_TIMEOUT=.*/CONFIG_PANIC_TIMEOUT=0/' "$config"
+        sed -i '/^CONFIG_PANIC_ON_OOPS_VALUE=/d' "$config"
+        grep -qx '# CONFIG_PANIC_ON_OOPS is not set' "$config" \
+            || abort "无法关闭 CONFIG_PANIC_ON_OOPS"
+        grep -qx 'CONFIG_PANIC_TIMEOUT=0' "$config" \
+            || abort "无法设置 CONFIG_PANIC_TIMEOUT=0"
+        grep -qx 'CONFIG_DEBUG_INFO_BTF=y' "$config" \
+            || abort "配置缺少 CONFIG_DEBUG_INFO_BTF=y"
+        grep -qx 'CONFIG_KSU=y' "$config" \
+            || abort "配置缺少 CONFIG_KSU=y"
+        echo "  缺失源文件、panic 和 BPF 兼容配置已修正"
+    fi
+
+    command -v "clang-$CLANG_VERSION" >/dev/null 2>&1 \
+        || abort "缺少 clang-$CLANG_VERSION，请先安装工具链"
+    command -v pahole >/dev/null 2>&1 \
+        || abort "缺少 pahole，A17 BTF 构建不能继续"
+    local pahole_ver
+    pahole_ver=$(sh scripts/pahole-version.sh pahole) || abort "无法读取 pahole 版本"
+    if [ -z "$pahole_ver" ] || [ "$pahole_ver" -lt 116 ]; then
+        abort "pahole 版本过低：$pahole_ver，至少需要 116"
+    fi
+    ok "BTF 工具链: pahole $pahole_ver"
+
+    # 固定到 A17 文档验证过的 KernelSU-Next v3.4.0-legacy 引擎版本。
+    local ksu_args="KSU_VERSION_OVERRIDE=33305 KSU_VERSION_TAG_OVERRIDE=v3.4.0-legacy"
+    local ksu_count
+    ksu_count=$(git -C drivers/kernelsu rev-list --count HEAD 2>/dev/null || true)
+    if ! [[ "$ksu_count" =~ ^[0-9]+$ ]] || [ "$ksu_count" -le 1 ]; then
+        warn "drivers/kernelsu 取不到有效提交数，使用固定 v3.4.0-legacy 版本 33305"
+    else
+        ok "KernelSU-Next 版本固定为 33305（git 提交数 ${ksu_count}）"
     fi
 
     # 编译并保存完整日志（后台），同时实时显示错误
@@ -81,7 +117,7 @@ build_kernel() {
     echo "📝 详细分析: $detail_log"
     
     # 编译并保存所有输出
-    make O=out -j$(nproc) CC="ccache clang-$CLANG_VERSION" KCFLAGS="-w" Image 2>&1 | tee "$full_log"
+    make O=out -j$(nproc) CC="ccache clang-$CLANG_VERSION" KCFLAGS="-w" $ksu_args Image 2>&1 | tee "$full_log"
     
     # 检查编译结果
     if [ ${PIPESTATUS[0]} -ne 0 ]; then
@@ -166,7 +202,11 @@ build_kernel() {
         abort "编译失败"
     fi
     
-    ok "编译成功"
+    [ -s out/arch/arm64/boot/Image ] || abort "没有生成 out/arch/arm64/boot/Image"
+    [ -s out/vmlinux ] || abort "没有生成 out/vmlinux，无法验证 BTF"
+    readelf -S out/vmlinux 2>/dev/null | grep '\.BTF' >/dev/null \
+        || abort "out/vmlinux 缺少 .BTF，A17 bpfloader 会失败"
+    ok "编译成功，BTF 已生成"
 }
 
 
@@ -176,6 +216,7 @@ build_kernel() {
 add_erofs_to_fstab() {
     local fstab_file="$1"
     [ -f "$fstab_file" ] || return 0
+    [ "${ENABLE_EROFS_FSTAB:-0}" = "1" ] || return 0
 
     # 跳过没有 ext4 条目的 fstab（如 fstab.tuna）
     grep -qE "^(system|vendor|product|mi_ext|system_ext) .* ext4" "$fstab_file" 2>/dev/null || return 0
@@ -188,16 +229,16 @@ add_erofs_to_fstab() {
     # 定义需要添加 erofs 的分区及其对应的 ext4 行匹配模式
     # 格式: "分区名|挂载点|erofs选项|匹配的ext4行关键词"
     local partitions=(
-        "system|/system|ro wait,slotselect,avb=vbmeta_system,logical,first_stage_mount,avb_keys=/avb/q-gsi.avbpubkey:/avb/r-gsi.avbpubkey:/avb/s-gsi.avbpubkey|^system .* ext4"
-        "vendor|/vendor|ro wait,slotselect,avb,logical,first_stage_mount|^vendor .* ext4"
-        "product|/product|ro wait,slotselect,avb,logical,first_stage_mount|^product .* ext4"
+        "system|/system|ro wait,slotselect,avb=vbmeta_system,logical,first_stage_mount,avb_keys=/avb/q-gsi.avbpubkey:/avb/r-gsi.avbpubkey:/avb/s-gsi.avbpubkey,nofail|^system .* ext4"
+        "vendor|/vendor|ro wait,slotselect,avb,logical,first_stage_mount,nofail|^vendor .* ext4"
+        "product|/product|ro wait,slotselect,avb,logical,first_stage_mount,nofail|^product .* ext4"
         "mi_ext|/mnt/vendor/mi_ext|ro wait,slotselect,avb=vbmeta,logical,first_stage_mount,nofail|^mi_ext .* ext4"
-        "system_ext|/system_ext|ro wait,avb,logical,first_stage_mount,slotselect|^system_ext .* ext4"
+        "system_ext|/system_ext|ro wait,avb,logical,first_stage_mount,slotselect,nofail|^system_ext .* ext4"
     )
 
     local modified=0
     for entry in "${partitions[@]}"; do
-        IFS='|' read -r part mount opts ext4_pattern <<< "$entry"
+        IFS='|' read -r part mount opts _ <<< "$entry"
 
         # 检查该分区是否已有 erofs 条目
         if grep -q "^${part} .* erofs" "$tmp_fstab" 2>/dev/null; then
@@ -205,27 +246,49 @@ add_erofs_to_fstab() {
         fi
 
         # 查找对应的 ext4 行
-        local ext4_line=$(grep -m1 "$ext4_pattern" "$tmp_fstab" 2>/dev/null)
+        local ext4_line
+        ext4_line=$(awk -v p="$part" '$1 == p && $3 == "ext4" { print; exit }' "$tmp_fstab")
         if [ -z "$ext4_line" ]; then
             continue
         fi
 
-        # 生成 erofs 行：将 ext4 替换为 erofs，其余保持不变
-        local erofs_line=$(echo "$ext4_line" | sed "s| ${part} | ${mount} erofs ${opts}|" | sed 's| ext4 | erofs |')
+        # 保留原 ext4 选项，替换文件系统字段，并合并缺失的 erofs 选项。
+        local erofs_line
+        erofs_line=$(printf '%s\n' "$ext4_line" | awk -v mnt="$mount" -v extra="$opts" '
+            {
+                $2 = mnt;
+                $3 = "erofs";
+                n = split(extra, a, /[ ,]+/);
+                for (i = 1; i <= n; i++) {
+                    if (a[i] == "" || a[i] == "ro")
+                        continue;
+                    if (a[i] == "avb" && $5 ~ /(^|,)avb(=|,|$)/)
+                        continue;
+                    if (a[i] ~ /^avb_keys=/ && $5 ~ /(^|,)avb_keys=/)
+                        continue;
+                    if (index("," $5 ",", "," a[i] ",") == 0)
+                        $5 = $5 (length($5) ? "," : "") a[i];
+                }
+                print;
+            }')
+        [ -n "$erofs_line" ] || return 1
 
-        # 如果 sed 替换失败（格式不匹配），用备用方案构造
-        if [ -z "$erofs_line" ] || ! echo "$erofs_line" | grep -q "erofs"; then
-            erofs_line="${part} ${mount} erofs ${opts}"
-        fi
-
-        # 在 ext4 行之前插入 erofs 行
-        sed -i "/^${part} .* ext4/i\\${erofs_line}" "$tmp_fstab"
+        # 用 awk 插入到该分区第一条 ext4 行之前，避免 sed 对特殊字符的解释。
+        local tmp_out="${tmp_fstab}.new"
+        awk -v p="$part" -v line="$erofs_line" '
+            $1 == p && $3 == "ext4" && !done {
+                print line;
+                done = 1;
+            }
+            { print }
+        ' "$tmp_fstab" > "$tmp_out" || { rm -f "$tmp_out"; return 1; }
+        mv -f "$tmp_out" "$tmp_fstab" || return 1
         modified=1
-        echo "    + ${part}: erofs 条目已添加"
+        echo "    + ${part}: ${erofs_line}"
     done
 
     if [ "$modified" -eq 1 ]; then
-        cp "$tmp_fstab" "$fstab_file"
+        cp "$tmp_fstab" "$fstab_file" || { rm -f "$tmp_fstab"; return 1; }
         echo "  ✅ fstab 修复完成"
     else
         echo "  ℹ️  fstab 已包含 erofs，无需修改"
@@ -243,14 +306,11 @@ pack_img() {
     rm -rf "$tmp" && mkdir "$tmp" && cd "$tmp"
 
     # ========== 底包选择与校验 ==========
-    # 绝不能把内核塞进原厂 A13 的 user ramdisk：那种 ramdisk 的 first_stage fstab 只有
-    # ext4+AVB，内核配它会第一屏就死并回落 fastboot。
-    # 判据必须是解包后的 ramdisk 内容：MTK 的 androidboot.* 由 bootloader 传入，
-    # 镜像里根本没有这些字符串（旧的 strings 判据对任何包都返回假）。
+    # 原厂 user ramdisk 可以作为底包：下面的适配逻辑会补 AVB 公钥、可选 erofs
+    # 条目和 androidboot.selinux。BASE_IMG 可指向 stock boot.img 或已验证底包。
     local base_img="${BASE_IMG:-$boot_dir/boot.img}"
     local adapt_stock=0
-    # _base_is_stock：0 = 原厂 user ramdisk（可适配），1 = 不是。
-    # 判据必须是解包后的 ramdisk：MTK 的 androidboot.* 由 bootloader 传入，镜像里没有。
+    # _base_is_stock：0 = 原厂 user ramdisk（进入适配模式），1 = 其他镜像。
     _base_is_stock() {
         local _img="$1" _work _rc=1
         [ -f "$_img" ] || return 1
@@ -267,42 +327,33 @@ pack_img() {
         return $_rc
     }
     _base_ok() {
-        local _img="$1" _work _rc=0
+        local _img="$1" _work
         [ -f "$_img" ] || return 1
         _work=$(mktemp -d) || return 1
         ( cd "$_work" && "$boot_dir/magiskboot" unpack "$_img" >/dev/null 2>&1 ) \
             || { rm -rf "$_work"; return 1; }
-        if [ -f "$_work/ramdisk.cpio" ]; then
-            # 原厂 user ramdisk 标记：ro.build.type=user / ro.debuggable=0
-            if zcat -f "$_work/ramdisk.cpio" 2>/dev/null | strings -a \
-                 | grep -qE 'ro\.build\.type=user|ro\.debuggable=0'; then
-                _rc=1
-            fi
-        else
-            _rc=1
-        fi
+        [ -f "$_work/ramdisk.cpio" ] || { rm -rf "$_work"; return 1; }
         rm -rf "$_work"
-        return $_rc
+        return 0
     }
     if [ "${FORCE_BASE_IMG:-0}" = "1" ]; then
         warn "FORCE_BASE_IMG=1：跳过底包安全检查（仅对已验证底包使用）"
     elif _base_is_stock "$base_img"; then
         adapt_stock=1
-        warn "底包是原厂 user ramdisk → 进入「官方底包适配」模式（补 erofs fstab / GSI 公钥 / androidboot.selinux）"
+        warn "底包是原厂 user ramdisk → 进入 stock 适配模式（补 AVB / 可选 erofs / cmdline）"
     elif ! _base_ok "$base_img"; then
         if [ -n "${BASE_IMG:-}" ]; then
-            abort "BASE_IMG=$base_img 不是可开机底包（缺 androidboot.selinux=enforcing），拒绝打包"
+            abort "BASE_IMG=$base_img 不是可解包的 Android boot image"
         fi
-        warn "boot/boot.img 不是可开机底包（疑似原厂 user 镜像），自动改用已验证底包"
+        warn "boot/boot.img 无法作为底包，自动寻找可用镜像"
         local cand
         for cand in "$boot_dir/boot.img.good" \
-                    "$RELEASE_DIR/boot-Clang13-ksu-20261026_0240.img" \
                     $(ls -t "$RELEASE_DIR"/boot-*.img 2>/dev/null); do
             if _base_ok "$cand"; then base_img="$cand"; break; fi
         done
-        _base_ok "$base_img" || abort "找不到可开机底包：把 eng ramdisk 镜像放回 boot/boot.img，或 export BASE_IMG=/path/to/img"
-        ok "底包: $base_img"
+        _base_ok "$base_img" || abort "找不到可解包底包：把 boot.img 放回 boot/boot.img，或 export BASE_IMG=/path/to/img"
     fi
+    ok "底包: $base_img (EROFS=$ENABLE_EROFS_FSTAB)"
 
     ../magiskboot unpack "$base_img" || abort "解包失败"
     [ -f "$img_dir/Image.gz" ] && cp "$img_dir/Image.gz" kernel || cp "$img_dir/Image" kernel
@@ -318,81 +369,125 @@ pack_img() {
     fi
     echo "🔍 kernel 版本: ${_kver:-未知}"
 
-    # ========== EROFS fstab 检测与修复 ==========
-    # 打包时检查 ramdisk 的 fstab，缺 erofs 条目就补上(add_erofs_to_fstab 幂等,已有则跳过)
-    echo "🔍 检查 ramdisk fstab 是否包含 erofs..."
+    # ========== ramdisk fstab / AVB 适配 ==========
+    echo "🔍 检查 ramdisk：EROFS=${ENABLE_EROFS_FSTAB}，底包适配=${adapt_stock}"
     if [ -f ramdisk.cpio ]; then
-        # 下面的子 shell 会 cd 进解包目录，$PWD 随之改变：所有绝对路径必须提前取好
-        # （旧写法把 ramdisk 解到 $tmp 根目录、却去 $rd_tmp 里找 fstab，导致 fstab 从未被修改）
         local rd_cpio="$PWD/ramdisk.cpio"
         local rd_tmp="$PWD/_rd_fix$$"
-        mkdir -p "$rd_tmp"
+        local rd_ref="$PWD/_rd_ref$$"
+        local _ff _f _b _k _nd _nf _keys _missing _need_avb _changed _entries
+        rm -rf "$rd_tmp" "$rd_ref"
+        mkdir -p "$rd_tmp" "$rd_ref/first_stage_ramdisk"
         ( cd "$rd_tmp" && cpio -idm --quiet --no-absolute-filenames < "$rd_cpio" ) \
             || abort "ramdisk 解包失败（cpio -idm 退出异常）"
 
-        # 修复 first_stage_ramdisk 中的 fstab
-        for fstab in "$rd_tmp"/first_stage_ramdisk/fstab.*; do
-            [ -f "$fstab" ] && add_erofs_to_fstab "$fstab"
+        # 备份原始 fstab，后面只在内容真正变化时重压 ramdisk。
+        for _ff in "$rd_tmp"/first_stage_ramdisk/fstab.*; do
+            [ -f "$_ff" ] && cp -a "$_ff" "$rd_ref/first_stage_ramdisk/"
         done
 
-        # 原厂 ramdisk 适配：fstab 的 system 行引用 avb_keys=/avb/*.avbpubkey，
-        # 但原厂 ramdisk 里没有 /avb 目录（原厂只用 vbmeta_system 校验 ext4）。
-        # 一旦把 system 改成 erofs 优先，这些公钥必须存在，否则 fs_mgr 校验失败。
-        local _avb_added=0
-        if [ "$adapt_stock" = "1" ]; then
-            local _need_avb=0 _ff
+        _changed=0
+        if [ "$ENABLE_EROFS_FSTAB" = "1" ]; then
             for _ff in "$rd_tmp"/first_stage_ramdisk/fstab.*; do
-                [ -f "$_ff" ] && grep -q 'avb_keys=' "$_ff" && _need_avb=1
+                [ -f "$_ff" ] || continue
+                add_erofs_to_fstab "$_ff" || abort "fstab erofs 注入失败: $_ff"
             done
-            if [ "$_need_avb" = "1" ] && [ ! -s "$rd_tmp/first_stage_ramdisk/avb/q-gsi.avbpubkey" ]; then
-                local _keys=""
+        else
+            echo "ℹ️ 保持原始 ext4 fstab（ENABLE_EROFS_FSTAB=0）"
+        fi
+
+        # 在 fstab 最终内容上检查 AVB 引用，避免 erofs 行新增 avb_keys 后漏拷贝公钥。
+        _need_avb=0
+        for _ff in "$rd_tmp"/first_stage_ramdisk/fstab.*; do
+            [ -f "$_ff" ] && grep -q 'avb_keys=' "$_ff" && _need_avb=1
+        done
+        if [ "$_need_avb" = "1" ]; then
+            _missing=0
+            for _k in q r s; do
+                [ -s "$rd_tmp/first_stage_ramdisk/avb/${_k}-gsi.avbpubkey" ] || _missing=1
+            done
+            if [ "$_missing" = "1" ]; then
+                _keys=""
                 [ -s "$KERNEL_DIR/scripts/avb_keys/q-gsi.avbpubkey" ] && _keys="$KERNEL_DIR/scripts/avb_keys"
                 [ -z "$_keys" ] && [ -s "$boot_dir/avb_keys/q-gsi.avbpubkey" ] && _keys="$boot_dir/avb_keys"
                 if [ -n "$_keys" ]; then
                     mkdir -p "$rd_tmp/first_stage_ramdisk/avb"
-                    cp -f "$_keys"/*.avbpubkey "$rd_tmp/first_stage_ramdisk/avb/" 2>/dev/null
+                    cp -f "$_keys"/*.avbpubkey "$rd_tmp/first_stage_ramdisk/avb/" \
+                        || abort "复制 AVB 公钥失败"
+                    for _k in q r s; do
+                        [ -s "$rd_tmp/first_stage_ramdisk/avb/${_k}-gsi.avbpubkey" ] \
+                            || abort "AVB 公钥不完整: ${_k}-gsi.avbpubkey"
+                    done
+                    _changed=1
                     ok "已补 GSI AVB 公钥: $(ls -1 "$rd_tmp/first_stage_ramdisk/avb" | tr '\n' ' ')"
-                    _avb_added=1
                 else
-                    warn "缺 GSI 公钥（scripts/avb_keys 与 boot/avb_keys 都没有），改为从 fstab 移除 avb_keys="
+                    warn "缺 GSI 公钥，改为从 fstab 移除 avb_keys="
                     for _ff in "$rd_tmp"/first_stage_ramdisk/fstab.*; do
                         [ -f "$_ff" ] || continue
                         sed -i 's/,avb_keys=[^, ]*//g' "$_ff"
                     done
-                    _avb_added=1
+                    _need_avb=0
+                    _changed=1
                 fi
             fi
         fi
 
-        # 重新打包 ramdisk（保持原包顺序 + 新增文件，强制 root:root 属主）
-        local _names="$PWD/_names$$"
-        ( cd "$rd_tmp" && cpio -it --quiet < "$rd_cpio" 2>/dev/null > "$_names" ) \
-            || abort "读取 ramdisk 文件列表失败"
-        ( cd "$rd_tmp" && find first_stage_ramdisk/avb -type f 2>/dev/null \
-            | while IFS= read -r _nf; do grep -qxF "$_nf" "$_names" || echo "$_nf"; done ) \
-            >> "$_names" 2>/dev/null || true
-        if ( cd "$rd_tmp" && cpio -H newc -o -R 0:0 --quiet < "$_names" > "$rd_cpio.new" ) \
-            && [ -s "$rd_cpio.new" ] && mv -f "$rd_cpio.new" "$rd_cpio"; then
+        for _ff in "$rd_tmp"/first_stage_ramdisk/fstab.*; do
+            [ -f "$_ff" ] || continue
+            _b="$rd_ref/first_stage_ramdisk/$(basename "$_ff")"
+            if [ -f "$_b" ]; then
+                cmp -s "$_ff" "$_b" || _changed=1
+            else
+                _changed=1
+            fi
+        done
+
+        if [ "$_changed" -eq 0 ]; then
+            echo "ℹ️ fstab/AVB 无需修改，保留原 ramdisk"
+        else
+            local _names="$PWD/_names$$"
+            ( cd "$rd_tmp" && cpio -it --quiet < "$rd_cpio" 2>/dev/null > "$_names" ) \
+                || abort "读取 ramdisk 文件列表失败"
+
+            # 新目录必须先于文件写入；内核 initramfs 不会自动创建父目录。
+            for _nd in first_stage_ramdisk first_stage_ramdisk/avb; do
+                [ -d "$rd_tmp/$_nd" ] || continue
+                grep -qxF "$_nd" "$_names" || printf '%s\n' "$_nd" >> "$_names"
+            done
+            ( cd "$rd_tmp" && find first_stage_ramdisk/avb -type f 2>/dev/null \
+                | while IFS= read -r _nf; do grep -qxF "$_nf" "$_names" || printf '%s\n' "$_nf"; done ) \
+                >> "$_names" 2>/dev/null || true
+
+            ( cd "$rd_tmp" && cpio -H newc -o -R 0:0 --quiet < "$_names" > "$rd_cpio.new" ) \
+                || abort "ramdisk 重压失败"
+            [ -s "$rd_cpio.new" ] || abort "ramdisk 重压产物为空"
+            _entries=$(cpio -it --quiet < "$rd_cpio.new" 2>/dev/null) \
+                || abort "无法读取新 ramdisk 条目"
+            if [ "$_need_avb" = "1" ]; then
+                printf '%s\n' "$_entries" | grep -qxF 'first_stage_ramdisk/avb' \
+                    || abort "新 ramdisk 缺少 first_stage_ramdisk/avb 目录条目"
+                for _k in q r s; do
+                    printf '%s\n' "$_entries" | grep -qxF "first_stage_ramdisk/avb/${_k}-gsi.avbpubkey" \
+                        || abort "新 ramdisk 缺少 ${_k}-gsi.avbpubkey"
+                done
+            fi
+            mv -f "$rd_cpio.new" "$rd_cpio" || abort "替换 ramdisk.cpio 失败"
             rm -f "$_names"
             ok "ramdisk 已更新（保持原顺序 + root:root 属主）"
-        else
-            rm -f "$_names"
-            abort "ramdisk 重压失败：拒绝用未修改的 ramdisk 继续打包"
         fi
-        rm -rf "$rd_tmp"
-        echo "✅ ramdisk 已更新"
+        rm -rf "$rd_tmp" "$rd_ref"
     fi
 
-    local out="$RELEASE_DIR/boot-${KERNEL_VERSION}-${ts}.img"
+    local out="$RELEASE_DIR/boot-${EROFS_TAG}-${KERNEL_VERSION}-normal-${ts}.img"
     ../magiskboot repack "$base_img" "$out" || abort "打包失败"
     [ -s "$out" ] || abort "打包产物不存在或为空: $out"
 
-    # 原厂底包适配：cmdline 必须带 androidboot.selinux=enforcing
-    # （原厂是 buildvariant=user；eng 底包已带时脚本会自动跳过）
-    if [ "$adapt_stock" = "1" ] && [ -f "$KERNEL_DIR/scripts/patch_boot_cmdline.py" ]; then
-        python3 "$KERNEL_DIR/scripts/patch_boot_cmdline.py" "$out" "androidboot.selinux=enforcing" \
-            || warn "cmdline 适配失败（底包可能不是标准 Android boot header）"
-    fi
+    [ -f "$KERNEL_DIR/scripts/patch_boot_cmdline.py" ] \
+        || abort "缺少 scripts/patch_boot_cmdline.py"
+    python3 "$KERNEL_DIR/scripts/patch_boot_cmdline.py" "$out" \
+        "androidboot.selinux=enforcing" \
+        "androidboot.init_fatal_reboot_target=normal" \
+        || abort "cmdline 修补失败，拒绝产出镜像"
     ok "boot.img: $out"
     cd "$boot_dir" && rm -rf "$tmp"
 }
@@ -407,35 +502,45 @@ setup_once() {
     fi
 
     echo "首次运行，安装依赖..."
-    
-    # 安装 Clang
-    if ! command -v clang-$CLANG_VERSION > /dev/null; then
-        echo "安装 Clang $CLANG_VERSION..."
-        sudo apt-get update -qq
-        sudo apt-get install -y clang-$CLANG_VERSION lld-$CLANG_VERSION llvm-$CLANG_VERSION
+
+    local sudo_cmd=()
+    if [ "$(id -u)" -ne 0 ]; then
+        command -v sudo >/dev/null 2>&1 || abort "非 root 用户且没有 sudo"
+        sudo_cmd=(sudo)
     fi
 
-    # 安装交叉编译工具链
-    if ! command -v aarch64-linux-gnu-gcc > /dev/null; then
-        echo "安装 ARM64 交叉编译工具链..."
-        sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
-    fi
-    if ! command -v arm-linux-gnueabi-gcc > /dev/null; then
-        echo "安装 ARM32 交叉编译工具链..."
-        sudo apt-get install -y gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi
-    fi
+    "${sudo_cmd[@]}" apt-get update -qq || abort "apt-get update 失败"
+    local pkgs=(
+        clang-14 lld-14 llvm-14 dwarves
+        gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+        gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi
+        build-essential flex bison libssl-dev libelf-dev
+        bc cpio rsync zip make python3 ccache
+    )
+    "${sudo_cmd[@]}" apt-get install -y --no-install-recommends "${pkgs[@]}" \
+        || abort "构建依赖安装失败"
 
-    # 安装编译依赖
-    local pkgs=(build-essential flex bison libssl-dev libelf-dev bc cpio rsync zip make python3 ccache)
-    sudo apt-get install -y "${pkgs[@]}" 2>/dev/null
+    local cmd
+    for cmd in "clang-$CLANG_VERSION" ccache make python3 cpio pahole \
+               aarch64-linux-gnu-gcc arm-linux-gnueabi-gcc; do
+        command -v "$cmd" >/dev/null 2>&1 || abort "依赖安装后仍缺少: $cmd"
+    done
+
+    local pahole_ver
+    pahole_ver=$(sh scripts/pahole-version.sh pahole) || abort "无法读取 pahole 版本"
+    if [ -z "$pahole_ver" ] || [ "$pahole_ver" -lt 116 ]; then
+        abort "pahole 版本过低：$pahole_ver，至少需要 116"
+    fi
 
     # 标记完成
     touch "$SETUP_FLAG"
-    ok "依赖安装完成"
-    
-    echo ""
-    echo "按回车继续..."
-    read
+    ok "依赖安装完成（Clang $CLANG_VERSION / pahole $pahole_ver）"
+
+    if [ -z "${CHOPIN_NONINTERACTIVE:-}" ]; then
+        echo ""
+        echo "按回车继续..."
+        read
+    fi
 }
 
 # ==================== 清理日志 ====================
@@ -468,7 +573,8 @@ show_error() {
 # ==================== 主流程 ====================
 setup_once
 mkdir -p "$RELEASE_DIR"
-ccache -M 32G
+command -v ccache >/dev/null 2>&1 || abort "ccache 未安装"
+ccache -M 32G || abort "ccache 初始化失败"
 
 echo ""
 echo "  Xiaomi chopin 内核编译"

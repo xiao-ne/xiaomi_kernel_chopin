@@ -44,10 +44,18 @@ endif
     $(MODULE_NAME)-objs += power_throttling/test.o
 
 
-    # Do build-in for Makefile checking
-    export CONFIG_WLAN_DRV_BUILD_IN=y
+    # The way the phone's own Android build has it: conninfra built in,
+    # and the WLAN driver with its character device as modules that load
+    # into the running kernel. A recovery needs that, for it starts the
+    # WLAN long after the kernel is up. The build-in way stays the
+    # default and is then only Makefile checking.
+    ifeq ($(WLAN_DRV_MODULES),1)
+        export CONFIG_WLAN_DRV_BUILD_IN=n
+    else
+        export CONFIG_WLAN_DRV_BUILD_IN=y
+    endif
 
-    ifeq ($(CONFIG_WLAN_DRV_BUILD_IN),y)
+    ifneq ($(filter $(CONFIG_WLAN_DRV_BUILD_IN),y n),)
         MTK_PLATFORM_ID := $(patsubst CONSYS_%,%,$(subst ",,$(CONFIG_MTK_COMBO_CHIP)))
 
         ifneq (,$(filter $(CONFIG_MTK_COMBO_CHIP), "CONSYS_6877"))
@@ -86,12 +94,20 @@ endif
             export WIFI_IP_SET=1
         endif
 
-        # Do build-in for xxx.c checking
-        subdir-ccflags-y += -D MTK_WCN_REMOVE_KERNEL_MODULE
-        subdir-ccflags-y += -D MTK_WCN_BUILT_IN_DRIVER
-        obj-y += $(PATH_TO_WMT_DRV)/
-        obj-y += $(PATH_TO_WLAN_CHR_DRV)/
-        obj-y += $(PATH_TO_WLAN_DRV)/
+        ifeq ($(WLAN_DRV_MODULES),1)
+            # Each of these names itself, so connadp's name is not carried
+            # into them.
+            MODULE_NAME :=
+            obj-m += $(PATH_TO_WLAN_CHR_DRV)/
+            obj-m += $(PATH_TO_WLAN_DRV)/
+        else
+            # Do build-in for xxx.c checking
+            subdir-ccflags-y += -D MTK_WCN_REMOVE_KERNEL_MODULE
+            subdir-ccflags-y += -D MTK_WCN_BUILT_IN_DRIVER
+            obj-y += $(PATH_TO_WMT_DRV)/
+            obj-y += $(PATH_TO_WLAN_CHR_DRV)/
+            obj-y += $(PATH_TO_WLAN_DRV)/
+        endif
 
         # For BT built-in mode start @{
         ifneq (,$(filter $(CONFIG_MTK_COMBO_CHIP), "CONSYS_6885"))

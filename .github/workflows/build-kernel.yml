@@ -39,7 +39,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang-13 lld-13 llvm-13 \
+            clang-14 lld-14 llvm-14 dwarves \
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
             gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi \
             build-essential flex bison libssl-dev libelf-dev \
@@ -74,6 +74,31 @@ jobs:
         run: |
           test -s out/arch/arm64/boot/Image -o -s out/arch/arm64/boot/Image.gz \
             || { echo "没有 Image 产物"; exit 1; }
+          test -s out/vmlinux || { echo "没有 vmlinux 产物"; exit 1; }
+          readelf -S out/vmlinux | grep -q '\.BTF' \
+            || { echo "vmlinux 缺少 .BTF，拒绝上传"; exit 1; }
+          pahole --version
+
+      - name: 编译 WLAN 模块（recovery 起来后再加载）
+        env:
+          CLANG_VERSION: '14'
+        run: |
+          set -euo pipefail
+          # conninfra 仍然编进内核；这里只把 WLAN 驱动和它的字符设备编成模块，
+          # 和手机自己 Android 里的形态一致，由 recovery 开启 WLAN 时 insmod。
+          make O=out -j"$(nproc)" \
+            ARCH=arm64 SUBARCH=arm64 \
+            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            CC="ccache clang-$CLANG_VERSION" KCFLAGS="-w" \
+            M=drivers/misc/mediatek/connectivity \
+            WLAN_DRV_MODULES=1 modules 2>&1 | tail -60
+          mkdir -p wlan-modules
+          cp out/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.ko wlan-modules/
+          cp out/drivers/misc/mediatek/connectivity/wlan/core/gen4m/wlan_drv_gen4m.ko wlan-modules/
+          printf 'wmt_chrdev_wifi.ko:\nwlan_drv_gen4m.ko: wmt_chrdev_wifi.ko\n' > wlan-modules/modules.dep
+          modinfo wlan-modules/wmt_chrdev_wifi.ko | head -5
+          modinfo wlan-modules/wlan_drv_gen4m.ko | head -5
+          ls -l wlan-modules
 
       - name: 生成 TWRP 的 prebuilt kernel
         run: bash recovery/make-prebuilt.sh --out twrp-prebuilt --kernel-only
@@ -109,6 +134,7 @@ jobs:
             out/arch/arm64/boot/dtb.img
             out/arch/arm64/boot/dtbo.img
             twrp-prebuilt/kernel
+            wlan-modules/
             release/*.img
             full_*.log
           if-no-files-found: warn
