@@ -455,6 +455,8 @@ CONFIG_DEBUG_INFO=y
 # Android 17 的 libbpf/CO-RE 需要完整 DWARF 才能生成 vmlinux BTF；
 # reduced 会丢掉结构体成员偏移，pahole 也会因匿名 FWD 类型报错。
 CONFIG_DEBUG_INFO_BTF=y
+# DWARF 5 的 range list（FORM 0x22）ld 读不了，BTF 那一步会失败，按 4 输出。
+CONFIG_DEBUG_INFO_DWARF4=y
 CONFIG_FRAME_WARN=3600
 # CONFIG_PANIC_ON_OOPS is not set
 CONFIG_PANIC_TIMEOUT=0
