@@ -310,6 +310,14 @@ pack_img() {
     # 条目和 androidboot.selinux。BASE_IMG 可指向 stock boot.img 或已验证底包。
     local base_img="${BASE_IMG:-$boot_dir/boot.img}"
     local adapt_stock=0
+    # SKYWARD_BASE：用一份已经打好的 Skyward 镜像当底包 —— 它的 ramdisk 与
+    # cmdline 原样保留，只把内核换成这次编出来的 Image。fstab/AVB 适配和
+    # selinux=enforcing 的修补都不做，那些正是 Skyward 镜像里已经定好的。
+    local skyward_mode=0
+    if [ -n "${SKYWARD_BASE:-}" ]; then
+        base_img="$SKYWARD_BASE"
+        skyward_mode=1
+    fi
     # _base_is_stock：0 = 原厂 user ramdisk（进入适配模式），1 = 其他镜像。
     _base_is_stock() {
         local _img="$1" _work _rc=1
@@ -336,7 +344,10 @@ pack_img() {
         rm -rf "$_work"
         return 0
     }
-    if [ "${FORCE_BASE_IMG:-0}" = "1" ]; then
+    if [ "$skyward_mode" = "1" ]; then
+        _base_ok "$base_img" || abort "SKYWARD_BASE=$base_img 不是可解包的 boot image"
+        ok "Skyward 模式：ramdisk 与 cmdline 取自 $base_img，只替换内核"
+    elif [ "${FORCE_BASE_IMG:-0}" = "1" ]; then
         warn "FORCE_BASE_IMG=1：跳过底包安全检查（仅对已验证底包使用）"
     elif _base_is_stock "$base_img"; then
         adapt_stock=1
@@ -371,7 +382,7 @@ pack_img() {
 
     # ========== ramdisk fstab / AVB 适配 ==========
     echo "🔍 检查 ramdisk：EROFS=${ENABLE_EROFS_FSTAB}，底包适配=${adapt_stock}"
-    if [ -f ramdisk.cpio ]; then
+    if [ "$skyward_mode" = "0" ] && [ -f ramdisk.cpio ]; then
         local rd_cpio="$PWD/ramdisk.cpio"
         local rd_tmp="$PWD/_rd_fix$$"
         local rd_ref="$PWD/_rd_ref$$"
@@ -478,16 +489,22 @@ pack_img() {
         rm -rf "$rd_tmp" "$rd_ref"
     fi
 
-    local out="$RELEASE_DIR/boot-${EROFS_TAG}-${KERNEL_VERSION}-normal-${ts}.img"
+    local tag="$EROFS_TAG"
+    [ "$skyward_mode" = "1" ] && tag="skyward"
+    local out="$RELEASE_DIR/boot-${tag}-${KERNEL_VERSION}-normal-${ts}.img"
     ../magiskboot repack "$base_img" "$out" || abort "打包失败"
     [ -s "$out" ] || abort "打包产物不存在或为空: $out"
 
-    [ -f "$KERNEL_DIR/scripts/patch_boot_cmdline.py" ] \
-        || abort "缺少 scripts/patch_boot_cmdline.py"
-    python3 "$KERNEL_DIR/scripts/patch_boot_cmdline.py" "$out" \
-        "androidboot.selinux=enforcing" \
-        "androidboot.init_fatal_reboot_target=normal" \
-        || abort "cmdline 修补失败，拒绝产出镜像"
+    if [ "$skyward_mode" = "1" ]; then
+        ok "Skyward 模式：cmdline 保持底包的 androidboot.selinux=permissive"
+    else
+        [ -f "$KERNEL_DIR/scripts/patch_boot_cmdline.py" ] \
+            || abort "缺少 scripts/patch_boot_cmdline.py"
+        python3 "$KERNEL_DIR/scripts/patch_boot_cmdline.py" "$out" \
+            "androidboot.selinux=enforcing" \
+            "androidboot.init_fatal_reboot_target=normal" \
+            || abort "cmdline 修补失败，拒绝产出镜像"
+    fi
     ok "boot.img: $out"
     cd "$boot_dir" && rm -rf "$tmp"
 }
