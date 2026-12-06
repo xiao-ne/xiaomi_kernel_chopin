@@ -491,7 +491,7 @@ pack_img() {
 
     local tag="$EROFS_TAG"
     [ "$skyward_mode" = "1" ] && tag="skyward"
-    local out="$RELEASE_DIR/boot-${tag}-${KERNEL_VERSION}-normal-${ts}.img"
+    local out="$RELEASE_DIR/boot-${tag}-${KERNEL_VERSION}-${ts}.img"
     ../magiskboot repack "$base_img" "$out" || abort "打包失败"
     [ -s "$out" ] || abort "打包产物不存在或为空: $out"
 
