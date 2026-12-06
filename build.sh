@@ -100,15 +100,19 @@ build_kernel() {
     fi
     ok "BTF 工具链: pahole $pahole_ver"
 
-    # 固定到 A17 文档验证过的 KernelSU-Next v3.4.0-legacy 引擎版本。
-    local ksu_args="KSU_VERSION_OVERRIDE=33305 KSU_VERSION_TAG_OVERRIDE=v3.4.0-legacy"
+    # 版本号按子模块的提交数推出来（30000 + 提交数 + 289，和上游 Kbuild 一致）。
+    # 自己算一遍再显式传进去，是因为子模块缺 .git 时 Kbuild 会退回版本 1，管理器
+    # 会拒绝配对；算不出来才用这个固定值。
+    local ksu_version=33331
     local ksu_count
     ksu_count=$(git -C drivers/kernelsu rev-list --count HEAD 2>/dev/null || true)
-    if ! [[ "$ksu_count" =~ ^[0-9]+$ ]] || [ "$ksu_count" -le 1 ]; then
-        warn "drivers/kernelsu 取不到有效提交数，使用固定 v3.4.0-legacy 版本 33305"
+    if [[ "$ksu_count" =~ ^[0-9]+$ ]] && [ "$ksu_count" -gt 1 ]; then
+        ksu_version=$((30000 + ksu_count + 289))
+        ok "KernelSU-Next 版本 ${ksu_version}（子模块提交数 ${ksu_count}）"
     else
-        ok "KernelSU-Next 版本固定为 33305（git 提交数 ${ksu_count}）"
+        warn "drivers/kernelsu 取不到有效提交数，使用固定版本 ${ksu_version}"
     fi
+    local ksu_args="KSU_VERSION_OVERRIDE=${ksu_version} KSU_VERSION_TAG_OVERRIDE=v3.4.0-legacy"
 
     # 编译并保存完整日志（后台），同时实时显示错误
     echo "开始编译..."
