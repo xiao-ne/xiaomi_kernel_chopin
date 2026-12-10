@@ -67,6 +67,16 @@ build_kernel() {
         make O=out olddefconfig 2>/dev/null
     fi
 
+    # The vendor defconfig names Android-prefixed binutils, but this build
+    # environment installs the Debian GNU cross toolchain.  Keep the
+    # defconfig from overriding CROSS_COMPILE and causing a missing
+    # aarch64-linux-android-ld error.
+    sed -i 's/^CONFIG_CROSS_COMPILE=.*/CONFIG_CROSS_COMPILE="aarch64-linux-gnu-"/' out/.config
+    sed -i 's/^CONFIG_CROSS_COMPILE_ARM32=.*/CONFIG_CROSS_COMPILE_ARM32="arm-linux-gnueabi-"/' out/.config
+    make O=out olddefconfig 2>/dev/null
+    grep -qx 'CONFIG_CROSS_COMPILE="aarch64-linux-gnu-"' out/.config \
+        || abort "无法设置 ARM64 交叉编译器前缀"
+
     # ========== 关键配置硬校验（fail loudly，绝不带病出包） ==========
     # 缺源文件的驱动（MT8168/MT8183 时钟、MT8183 pinctrl、AEE ipanic）和
     # panic-on-oops 的关闭现在都由 chopin_defconfig 负责（"is not set" 行），
@@ -89,6 +99,18 @@ build_kernel() {
             || abort "配置缺少 CONFIG_KSU=y"
         echo "  关键配置校验通过（panic/oops、缺源驱动、BTF、KSU）"
     fi
+
+    # ========== 安装 UAPI 头到 out/usr/include ==========
+    # KernelSU-Next 的 preinit runner 需要 $(objtree)/usr/include/linux/unistd.h
+    # 才能编出来（drivers/kernelsu/kernel/Kbuild 里检查这个路径）。4.14 内核没有
+    # CONFIG_HEADERS_INSTALL 选项，但 Makefile 里 INSTALL_HDR_PATH 默认就是
+    # $(objtree)/usr，所以手动跑一次 headers_install 把头装到 out/usr/include。
+    # 缺这一步的话 preinit 被禁用 → /data/adb/ksu/init 不生成 → 模块永远不挂载。
+    make O=out ARCH=arm64 CC="ccache clang-$CLANG_VERSION" headers_install \
+        || abort "UAPI 头安装失败（preinit runner 无法编译）"
+    [ -f out/usr/include/linux/unistd.h ] \
+        || abort "out/usr/include/linux/unistd.h 未生成，preinit 无法启用"
+    ok "UAPI 头已安装: out/usr/include（preinit runner 可编译）"
 
     command -v "clang-$CLANG_VERSION" >/dev/null 2>&1 \
         || abort "缺少 clang-$CLANG_VERSION，请先安装工具链"
@@ -205,6 +227,21 @@ build_kernel() {
     readelf -S out/vmlinux 2>/dev/null | grep '\.BTF' >/dev/null \
         || abort "out/vmlinux 缺少 .BTF，A17 bpfloader 会失败"
     ok "编译成功，BTF 已生成"
+
+    # ========== 校验 preinit runner 真的编进去了 ==========
+    # preinit 被禁用时内核不会在 init 早期跑 ksud 的 preinit 阶段，
+    # /data/adb/ksu/init 不生成 → 模块永远不挂载（ksud module list 里
+    # mount 一直是 false）。这属于静默失效，必须在打包前拦住。
+    if grep -q "preinit disabled" "$full_log"; then
+        abort "KernelSU preinit 被禁用（构建日志有 'preinit disabled'），模块将无法挂载"
+    fi
+    [ -s out/drivers/kernelsu/kernel/preinit/runner.elf ] \
+        || abort "preinit runner.elf 未生成，KernelSU preinit 未启用"
+    if grep -q "preinit enabled" "$full_log"; then
+        ok "KernelSU preinit 已启用（runner.elf 已编入内核）"
+    else
+        warn "构建日志未出现 'preinit enabled'，请人工确认 preinit 状态"
+    fi
 }
 
 # ==================== WLAN 模块（recovery 加载用） ====================

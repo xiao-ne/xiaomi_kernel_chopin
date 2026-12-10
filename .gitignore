@@ -160,3 +160,6 @@ out/
 /ramdisk.cpio
 /dtb/
 build_fix_*.log
+
+# Boot partition backups before flashing
+backups/
