@@ -169,11 +169,36 @@ SUSFS v2.0.0 NON-GKI）。管理器 versionCode 必须 **≤ 33305**，否则管
 | --- | --- | --- |
 | zstd/lz4hc 后端编入 | 两个算法源码一直在树（`crypto/zstd.c`、`crypto/lz4hc.c`），但 `CONFIG_CRYPTO_ZSTD/LZ4HC` 从未打开，zram 只能用 lzo/lz4/deflate。同时开 `MIUI_ZRAM_MEMORY_TRACKING`（`/sys/block/zramX/` 页生命期统计，供 A/B 对比测量） | `ef0258377` |
 | zram 默认压缩器 lz4 → zstd | 压缩率约为 lz4 两倍（设备实测 lz4 基线 4.3:1：80MB→19.8MB），MT6891 有算力余量；lz4 仍编入可运行时切回 | `7d4e1d99c` |
+| **vendor lz4 覆盖反制** | Zstd1 实测 vendor rc 的 lz4 写入赢过驱动默认值 → 不编 `CRYPTO_LZ4`（ZRAM 去 select、defconfig 去行），vendor 写入失败，zstd 长期生效；A/B 对比用 Zstd1（lz4 生效）与 Zstd2（zstd 生效）两版镜像跨机比对，或回编一行 | `59401c1ef` |
 
 **实机事实（决定设计的两条）**：
-1. **vendor rc 会强制写 lz4**：`/vendor/etc/init/hw/init.mt6893.rc:140` 与 `init.ago.rc:4` 在 Mount_END `write /sys/block/zram0/comp_algorithm lz4`。vendor 分区刷 boot 改不了；4.14 的 zram 在 device 已初始化后改算法返回 `-EBUSY`，而 fstab（`fstab.enableswap` `zramsize=55%`）的 swap 挂载在 Mount_END 之前——**驱动默认值就是最终生效值**，实测 zstd 是否顶住见刷机验证。
+1. ~~vendor rc 会强制写 lz4~~ → **实锤并已反制**：`init.mt6893.rc:140` / `init.ago.rc:4` 在 Mount_END `write /sys/block/zram0/comp_algorithm lz4`，且该写入发生在 zram 初始化之前 → 会成功并盖过驱动默认值。Zstd1 实机验证 `[lz4]` 依旧生效，证实写入赢了。反制 = **C5：不编 CRYPTO_LZ4**（zram Kconfig 去 select + defconfig 去行），vendor 写入变成 unknown algorithm 失败，zstd 默认值长期生效；erofs 用 `LZ4_DECOMPRESS`（lib 直连）不受影响。回编 lz4 做对比 = defconfig 一行 + 重编。
 2. **VM 调参无需动**：vendor 已经把 `/proc/sys/vm/swappiness` 设为 **100**、`watermark_scale_factor=55`、`min_free_kbytes=10582`（全是 zram-first 的合理值），内核默认保持原样。
 3. **`MTK_GMO_RAM_OPTIMIZE` 评估后明确不开**：连锁 `select CC_OPTIMIZE_FOR_SIZE`（全内核 -Os）、悬空的 `select CRYPTO_LZ4K`（全树无实现）与 `MTK_ENABLE_AGO`，不是稳态改动，MIUI stock 亦未启用。
 4. zram 现状：8GB zram swap 在用（fstab 55% 但实机 disksize=100%，说明挂载后 MIUI 侧守护重配过）。
+5. **排障教训**：MIUI user 版对 su/ksu 域有 neverallow 级策略——`/sys/block/zram0/*` 写入、`swapon`、`mkswap` 在 permissive 下也一概 `Permission denied`，运行时切换压缩算法这条路走不通；一切 zram 重配只能内核侧或重启（重启走 MIUI 自建流程，swap 安全恢复）。
 
 **CPU 调度线（mainline uclamp 移植）**：进行中，见下方第 16 轮小节（随切片落地补齐）。
+
+## 九、CPU 调度现代化（第 16 轮起）
+
+### 第 16 轮：sched_setattr() 利用率钳制 uapi（2026-12-12）
+
+**侦察修正了方案**：原计划「4.19 引擎全量替换」，实测发现 4.14 老引擎已经带了
+per-task 写入函数（`set_task_util_{min,max}`，FPSGO `fbt_cpu_platform.c:90` 与
+WLAN `plat_priv.c:97` 现役调用）、`cpu.uclamp.*` cgroup 接口（非 SCHED_TUNE 路径）
+和 sysctl——真正缺的只是**标准 `sched_setattr()` 没接线**。把 4.19 引擎整体换掉
+会直接威胁 FPSGO/WLAN 两条现役路径，收益为零，故改为「**老引擎 + mainline uapi 门面**」：
+对外提供与 v5.3 完全一致的 syscall 语义，对内复用既有 clamp-group 引擎。
+
+| 改动 | 说明 | 提交 |
+| --- | --- | --- |
+| uapi 扩展 | `struct sched_attr` 增 `sched_util_{min,max}`（`SCHED_ATTR_SIZE_VER1`=56）；flag 编号对齐 mainline v5.3：`KEEP_POLICY=0x08 / KEEP_PARAMS=0x10 / UTIL_CLAMP_MIN=0x20 / UTIL_CLAMP_MAX=0x40`。`DL_OVERRUN(0x04)` 有意不定义（4.14 deadline 核心无法投递 overrun） | `c8599bfe3` |
+| sched_setattr 接线 | min>max / >1024 上游校验前置（拒绝时任务完全不动）；跨用户目标要求 CAP_SYS_NICE（自钳制免费）；只应用带 flag 的钳制——**不带 flag 的钳制保持原值**，policy-only 调用不会碰 FPSGO/schedtune 的既有 boost | `c8599bfe3` |
+| KEEP 语义 | `KEEP_POLICY`→SETPARAM_POLICY 保留现行 policy；`KEEP_PARAMS` 跳过 nice/priority/deadline 写入，并从 no-change 判定中排除（keep-all 调用不再引发无谓的 dequeue/enqueue） | `c8599bfe3` |
+| getattr 回读 | VER1 尺寸的调用者能读到任务请求的钳制值（VER0 老用户空间不受影响） | `c8599bfe3` |
+| 引擎未动 | clamp-group/schedtune/`uclamp_task_effective_util` 全部原样——perfserv、FPSGO、`cpu.uclamp.*`、sysctl 四条既有路径零感知 | `c8599bfe3` |
+
+验证工具：`tools/uclamp_test.c`（freestanding 静态 aarch64，7 项断言：设置/回读/
+min>max 拒绝且不留副作用/VER0+clampflag 拒绝/跨用户 EPERM/KEEP_POLICY/复位）。
+U1 判据 = 全 PASS + FPSGO 路径正常 + pstore 无 Oops。
