@@ -180,6 +180,23 @@ SUSFS v2.0.0 NON-GKI）。管理器 versionCode 必须 **≤ 33305**，否则管
 
 **CPU 调度线（mainline uclamp 移植）**：进行中，见下方第 16 轮小节（随切片落地补齐）。
 
+## 十、驱动维护
+
+### 第 17 轮：WLAN 模块构建链本地化（2026-12-12）
+
+内核里 WLAN 驱动保持内建（正常开机走厂商启动序列）；recovery 没有该序列，
+需要 `wmt_chrdev_wifi.ko` + `wlan_drv_gen4m.ko` 在运行时载入。此前只有 CI
+会编这两个模块，本地 build.sh 的「模块化」承诺不成立。
+
+`build.sh` 新增 `build_wlan_modules()`：同一 out/ 树（CONFIG_MODVERSIONS=y
+要求 CRC 来自同一份 Module.symvers）→ vermagic 与内核 release 硬校验 →
+strip 调试段（65MB→4.9MB，modversions 保留，strip 后复验）→ 归档
+`release/wlan-modules/` + modules.dep。接入菜单 1/2，新增菜单 6。
+
+两个坑记在注释里：`CC` 必须经 make 命令行传（Makefile 普通赋值覆盖环境变量，
+否则静默落到 gcc 4.9 报 too old）；M= 构建顺带产出的 `conninfra.ko` 不可安装
+（内核里 conninfra 内建，重复注册会 SError）。
+
 ## 九、CPU 调度现代化（第 16 轮起）
 
 ### 第 16 轮：sched_setattr() 利用率钳制 uapi（2026-12-12）
