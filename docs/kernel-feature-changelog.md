@@ -1,11 +1,13 @@
-# chopin 内核功能变更记录（2026-10-24 → 2026-11-10）
+# chopin 内核功能变更记录（2026-10-24 → 2026-12-06）
 
 本文件按**功能线**而不是按提交时间罗列，方便回答「这个内核相对原厂/上游到底改了什么」。
 逐条 commit 用 `git log --oneline` 看；每项末尾标注对应提交与验证文档。
 
 基线：Xiaomi chopin（Redmi Note 10 Pro，MT6893）4.14.336，目标是把
 Android 13 的原厂内核改到能跑 **Android 17（HyperOS 3）**，同时接入
-**KernelSU-Next + SUSFS**。当前 HEAD 内核版本串 `4.14.336-KsExt4`。
+**KernelSU-Next + SUSFS**。内核版本串 = `4.14.336-<build.sh 版本名输入>`
+（如 `4.14.336-A13A17`），KernelSU 引擎版本由 build.sh 固定上报 33355
+（`KSU_VERSION_OVERRIDE`，对应 v3.4.2 管理器）。
 
 ---
 
@@ -154,7 +156,7 @@ SUSFS v2.0.0 NON-GKI）。管理器 versionCode 必须 **≤ 33305**，否则管
 | 项 | 状态 |
 | --- | --- |
 | 重启至 Download / EDL | **已重定向到 LK fastboot（`arch_reset()` 补丁）**。平台固件层本来没有这两个入口：`arch_reset()`（`drivers/watchdog/mediatek/wdk/wd_api.c:659`）的 cmd 白名单只有 `charger`/`recovery`/`bootloader`/`dm-verity device corrupted`/`kpoc`，其余落到 `WD_SW_RESET_BYPASS_PWR_KEY` 普通复位；LK（`lk_a`）里 `edl`/`boot-edl`/`boot-download`/`downinit` 全 0，Preloader 只认按键或工具握手。第 11 轮在 `bootloader` 分支后加了 `download`/`edl`/`downinit` 一支，直接调 `rtc_mark_fast()`，两个菜单项现在落到 `18D1:D00D` + `is-userspace: no` 的 LK 原生 fastboot（实测稳定 40s 以上），而该界面在此平台上能刷包括 preloader 与 LK 在内的全部分区，等价覆盖了 EDL 的救砖用途。详见 `docs/boot-recovery-reboot.md` 第 9 节 |命令能传到内核（pstore：`arch_reset: cmd = edl`），但 `drivers/watchdog/mediatek/wdk/wd_api.c:659 arch_reset()` 的 cmd 白名单只有 `charger`/`recovery`/`bootloader`/`dm-verity device corrupted`/`kpoc`，其余落到 `WD_SW_RESET_BYPASS_PWR_KEY` 普通复位；`enum rtc_spare_enum` 也没有 DL/EDL 项。LK（`lk_a`）里 `edl`/`boot-edl`/`boot-download`/`downinit` 全 0，22 条 `oem` 命令无一能进；Preloader 里 `bootonce`/`boot-fastboot`/`boot-recovery` 全 0，只有 `download keys are pressed` 与 `emergency download mode(timeout: %ds)` —— 只认按键/工具握手。详见 `docs/boot-recovery-reboot.md` 第 8 节 |
-| `Restrict shell root to ADB` | 内核缺对应 feature 位，管理器直接标注「内核不支持此特性」 |
+| `Restrict shell root to ADB` | 内核侧已支持：2026-12-06 的 KSU legacy 合并（子模块 `2bc500ba`，v3.4.2 ports）带回了 `KSU_FEATURE_SHELL_SU_ADB_ONLY`(=6) 和 `feature/shell_su_adb_only.c`，`core/init.c` 已注册 handler。旧表述「内核缺 feature 位」针对的是 33305 时代的子模块。管理器 3.4.2 开关的实机行为待复测 |
 | `adb remount` | ROM 是 `user` 构建 + dm-verity，即使 adbd 已是 root 也不可用 |
-| 宽容模式下的 selinux_hide | `feature/selinux_hide.c` 在非 enforcing 且非 late-load 时 `skip not enforcing`，挂宽容等于隐藏功能半残 |
+| 宽容模式下的 selinux_hide | 旧限制已随 2026-12-06 的 KSU 合并消失：现在的 `feature/selinux_hide.c` 不再有 "skip not enforcing" 早退，宽容模式下照常准备 fake status page 并挂 hook。实机复测待做 |
 | A17 DSU 首屏 | SurfaceFlinger 自我 abort（`sys_ptrace` 被拒导致 crash_dump64 无法产出 tombstone），permissive 救不了，需要补 A17 sepolicy |
