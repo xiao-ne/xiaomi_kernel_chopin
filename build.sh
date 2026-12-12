@@ -300,6 +300,8 @@ pack_img() {
     local ts=$(date +%Y%m%d_%H%M%S)
 
     cd "$boot_dir" || abort "boot目录不存在"
+    # 清掉上次异常退出留下的 tmp_* 残留（abort 不会走末尾的清理）
+    rm -rf "$boot_dir"/tmp_* 2>/dev/null
     rm -rf "$tmp" && mkdir "$tmp" && cd "$tmp"
 
     # ========== 底包选择与校验 ==========
@@ -364,6 +366,10 @@ pack_img() {
     ok "底包: $base_img (EROFS=$ENABLE_EROFS_FSTAB)"
 
     ../magiskboot unpack "$base_img" || abort "解包失败"
+    # 没编过就打包会静默用底包自带内核出包 —— 宁可报错（cp 失败时 kernel 会残留
+    # 底包内核，repack 照样成功，跟空 ramdisk 那两只虫同一个模式）
+    [ -s "$img_dir/Image" ] \
+        || abort "out/arch/arm64/boot/Image 不存在或为空 —— 先编译（菜单 1/2）再打包"
     [ -f "$img_dir/Image.gz" ] && cp "$img_dir/Image.gz" kernel || cp "$img_dir/Image" kernel
     [ -f "$img_dir/dtb" ] && cp "$img_dir/dtb" .
     [ -f "$img_dir/dtbo.img" ] && cp "$img_dir/dtbo.img" .
@@ -375,6 +381,7 @@ pack_img() {
     else
         _kver=$(strings -a kernel | grep -m1 "Linux version")
     fi
+    [ -n "$_kver" ] || abort "读不出内核版本串，Image 可能损坏 —— 重新编译"
     echo "🔍 kernel 版本: ${_kver:-未知}"
 
     # ========== ramdisk fstab / AVB 适配 ==========
