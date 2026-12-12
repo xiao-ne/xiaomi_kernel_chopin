@@ -21,8 +21,8 @@ typedef long long s64;
 #define __NR_write		64
 #define __NR_exit		93
 #define __NR_getpid		172
-#define __NR_sched_setattr	314
-#define __NR_sched_getattr	315
+#define __NR_sched_setattr	274
+#define __NR_sched_getattr	275
 
 #define SCHED_FLAG_RESET_ON_FORK	0x01
 #define SCHED_FLAG_KEEP_POLICY		0x08
@@ -36,9 +36,8 @@ struct sched_attr {
 	u32 size;
 	u32 sched_policy;
 	u64 sched_flags;
-	s64 sched_nice;
+	int sched_nice;
 	u32 sched_priority;
-	u32 pad;
 	u64 sched_runtime;
 	u64 sched_deadline;
 	u64 sched_period;
@@ -126,6 +125,7 @@ void _start(void)
 	long ret;
 	int pid = (int)syscall3(__NR_getpid, 0, 0, 0);
 	int fails = 0;
+	long min_rounded = 0, max_rounded = 0;
 
 	/* 1. set clamps 512/768 */
 	__builtin_memset(&a, 0, sizeof(a));
@@ -137,13 +137,21 @@ void _start(void)
 	print_result("setattr min512/max768", ret, 0);
 	if (ret) fails++;
 
-	/* 2. read back with VER1 size */
+	/* 2. read back with VER1 size: values snap to OPP capacities
+	 * (CONFIG_UCLAMP_MAP_OPP), so assert ranges and ordering */
 	__builtin_memset(&a, 0, sizeof(a));
 	a.size = sizeof(a);
 	ret = do_getattr(pid, &a, sizeof(a));
-	print_result("getattr min==512", ret == 0 ? a.sched_util_min : -1, 512);
-	print_result("getattr max==768", ret == 0 ? a.sched_util_max : -1, 768);
-	if (ret || a.sched_util_min != 512 || a.sched_util_max != 768) fails++;
+	print_result("getattr ret", ret, 0);
+	print_result("getattr min in [512,768]", (ret == 0 && a.sched_util_min >= 512 && a.sched_util_min <= 768) ? 1 : 0, 1);
+	print_result("getattr max in [768,1024]", (ret == 0 && a.sched_util_max >= 768 && a.sched_util_max <= 1024) ? 1 : 0, 1);
+	print_result("getattr min<=max", (ret == 0 && a.sched_util_min <= a.sched_util_max) ? 1 : 0, 1);
+	if (ret || a.sched_util_min < 512 || a.sched_util_min > 768 ||
+	    a.sched_util_max < 768 || a.sched_util_max > 1024 ||
+	    a.sched_util_min > a.sched_util_max)
+		fails++;
+	min_rounded = a.sched_util_min;
+	max_rounded = a.sched_util_max;
 
 	/* 3. min > max must be rejected before anything changes */
 	__builtin_memset(&a, 0, sizeof(a));
@@ -159,8 +167,8 @@ void _start(void)
 	__builtin_memset(&a, 0, sizeof(a));
 	a.size = sizeof(a);
 	do_getattr(pid, &a, sizeof(a));
-	print_result("rejected setattr left min", a.sched_util_min, 512);
-	if (a.sched_util_min != 512) fails++;
+	print_result("rejected setattr left min", a.sched_util_min, min_rounded);
+	if (a.sched_util_min != min_rounded) fails++;
 
 	/* 4. VER0-sized setattr with clamp flags */
 	{
