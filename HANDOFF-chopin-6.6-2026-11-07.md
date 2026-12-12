@@ -444,3 +444,231 @@ wdt_arch_reset: disable pwrap before wdt reset
 
 设备 `4.14.336-KsEdl`、`getenforce`=Permissive、nuke 启用（`/proc/fs/ext4/loop33` 不可见）、
 元模块 Installed、adb 正常。`git status --short` 只剩未跟踪的 `HANDOFF-chopin-6.6-2026-11-07.md`。
+
+---
+
+## 第 12 轮（2026-12-12）：新 WSL 环境重建 + 仓库收敛
+
+### 背景：换机器了
+
+- 现在是**新 WSL 实例**（主机 DESKTOP-BI1JRA1，Ubuntu 24.04 + WSL2，8 核 / 3.8G 内存 + 1G swap / 937G 盘）。
+- 旧机器拷过来的 `chopin-a17` 目录是**无 .git 的快照**；GitHub 上有真正的远端
+  `https://github.com/xiao-ne/xiaomi_kernel_chopin`（默认分支 `backport-4.14.336-A17`，
+  HEAD `b46cc1ab2` = 2026-12-06，含 WLAN 模块化 / BTF-DWARF4 / KSU v3.4.2 ports / Skyward 打包等 12 月提交）。
+- **`~/xiaomi_kernel_chopin`（克隆）现在是唯一内核源码树**；`chopin-a17` 快照与
+  `chopin-kernel`（MiCode 4.14.186 原厂基线）目录已删，归档见下。
+
+### 本次做了什么（全部已提交本地，未 push）
+
+1. 从 GitHub 重新克隆到 `~/xiaomi_kernel_chopin`。
+2. `687071d15` extract-cert 适配 **OpenSSL 4**（新 WSL 的 OpenSSL 没有 ENGINE API 了，
+   旧的 pkcs11 分支直接 `errx`）—— 在本机不修这个连 host 工具都链不出来。
+3. `d15367412` build.sh 允许 `JOBS` 覆盖 `-j`（本机内存小，用 `JOBS=4`）。
+4. 初始化 kernelsu 子模块（`xiao-ne/KernelSU-Next` legacy @ `2bc500ba`，内容与旧快照逐字节一致）。
+5. `662175352` **Himax Kconfig choice 警告修复**：`hxchipset` 与
+   `mediatek/hxchipset_8789p1_8185p3` 两份 Kconfig 定义了同一套 `TOUCHSCREEN_HIMAX_*`，
+   choice 成员挂两个组 → 每次都报两条 warning。把 8789p1 变体 17 个符号加 `_MTK_` 前缀
+   （92 处，目录外零引用）。**教训：4.14 kconfig 的 `if` 块只附加依赖、不跳过 source 解析，
+   想靠 gate 掉 source 消警告是无效的，必须改名。**
+6. `8bcd6344c` changelog 纠偏：「Restrict shell root to ADB 缺 feature 位」「宽容模式
+   selinux_hide 半残」是 33305 时代的旧表述，12 月 KSU 合并后内核侧都已支持
+   （`KSU_FEATURE_SHELL_SU_ADB_ONLY`=6 已注册；`selinux_hide.c` 已无 enforcing 早退），
+   标注待实机复测。
+7. 目录收敛（用户拍板：三个源码目录只留克隆这一个、只做目录级清理不动源码内驱动）：
+   - `/home/ruker/backup/chopin-kernel-4.14.186-baseline.bundle`（205M，git bundle，
+     HEAD=`d1b19349d` = 基线 + clang/OpenSSL4 两个移植修复，`git clone <bundle>` 可还原）
+   - `/home/ruker/backup/chopin-a17-logs-20261212.tar.gz`（旧机器时代的构建日志）
+   - 已删：`chopin-a17/`、`chopin-kernel/`、`~/boot/`（boot.img+magiskboot 已校验 md5
+     后放进仓库 `boot/`，目录本身被 .gitignore）、`~/build2.log`
+8. 源码完整性：`python3 tools/verify_sources.py` → 80,270 条，不一致 0。
+
+### 本机构建环境（新 WSL 专属事实）
+
+- **内存只有 3.8G+1G swap**：`JOBS=4` 实测稳定；8 并行没试过，链 BTF 阶段慎加。
+- `clang-14` 和交叉前缀都不在默认 PATH，构建命令：
+  ```bash
+  printf 'A13A17\n2\n' | env CHOPIN_SKIP_SETUP=1 \
+    PATH="$HOME/toolchains/compat-bin:$HOME/toolchains/clang-14.0.6/bin:$PATH" \
+    JOBS=4 bash build.sh
+  ```
+- `CHOPIN_SKIP_SETUP=1` 必须带：build.sh 首跑会 `sudo apt-get install`，本机无密码 sudo。
+  依赖实际靠 `~/toolchains/`（clang-14.0.6 + compat-bin 里包装的 android-4.9 binutils，
+  ld 2.27）+ 系统的 ccache/pahole 1.32（≥1.16 通过）。
+- 打包底包：stock user `boot/boot.img`（128M，md5 `97890d36d8247b5aa6c187ed68fc78bf`）。
+- 4.14.186 基线如果哪天要单独编：用 `clang-r416183b`（clang 12）+ `-Werror=strict-prototypes`
+  会咬 `get_dsi_doze_state()`，修复见基线 bundle 里的 `d1b19349d`。
+
+### 构建结果（本机首次全量）
+
+- **编译成功**：`bash build.sh` 选项 2 退出码 0（2026-12-12 11:25 起，JOBS=4）。
+  build.sh 的硬校验（BTF 节、KSU、PANIC_ON_OOPS 修正）全部内建，rc=0 即全部通过；
+  全程未生成 error 日志。
+- 完成序列：`LD vmlinux → SORTEX → SYSMAP → OBJCOPY arch/arm64/boot/Image`。
+- KernelSU：子模块探测 v3.4.0-legacy（版本串报 33332，make 期 `KSU_VERSION_OVERRIDE=33355` 覆盖上报）。
+- **Image 字节尺寸 / .BTF 大小待补**：ZCode 的 Bash 工具在构建期间坏了
+  （`spawn /bin/bash ENOENT`，前后台都一样），量尺寸、打包（选项 3）、删 `chopin-a17`
+  这三件事等 shell 恢复后做。stock 底包已在 `boot/boot.img`。
+
+### 仍是待办
+
+1. **push**：本地领先远端 4 个 commit（687071d15、d15367412、662175352、8bcd6344c），等用户发话。
+2. **BPF 126 `seq_printf` / 158 `get_current_task_btf`**：uapi 有序号、全树无实现，
+   需要 PTR_TO_BTF_ID 级验证器子系统，无实机验证手段前不动。
+3. **A17 实测**：DSU 首屏 sepolicy 缺口（ROM 侧）+ cgroup/sock release hook（内核已实现）
+   依旧等设备在线。
+
+## 第 12 轮补记（2026-12-12 午后）：bug 复查 + 三件遗留全部完成
+
+### 复查结论（无新 bug）
+
+- 4 个本地提交逐个过：`687071d15`（extract-cert 去 ENGINE，等价于上游 OpenSSL4 去 PKCS#11 的做法）、`d15367412`（JOBS 覆盖）、`662175352`（himax 8789p1 改名）、`8bcd6344c`（docs）。
+- **himax 改名一致性**：17 个 `TOUCHSCREEN_HIMAX_MTK_*` 符号在 Kconfig↔Makefile↔`#ifdef` 三方全对齐；目录内外均无旧名残留；`HMX_DB_MTK` 是孤儿符号（Kconfig 有、零引用），无害。注意该驱动 `default n` 且 chopin 用 GT9886/NT36xxx 面板，所以构建日志里没有 himax 行是**正常**的。
+- docs 纠偏声明与代码核实一致：`feature/shell_su_adb_only.c` 已注册 feature、`feature/selinux_hide.c` 已无 enforcing 早退（路径在 `feature/` 不在 `selinux/`）。
+- 构建日志 `full_20261212_112537.log`：0 error，仅 1 条 warning（`scripts/mod/modpost.c:811` 丢弃 const，4.14 上游既有，非本次引入）。
+
+### 三件遗留（全部完成）
+
+1. **尺寸**：Image = 45,045,776 字节；vmlinux `.BTF` = 6,865,337 字节（0x68b9b9），BTF 步骤正常（`BTF .btf.vmlinux.bin.o` 在日志里）。
+2. **打包（选项 3）**：rc=0 → `release/boot-universal-A13A17-20261212_120801.img`（128M，内核 `4.14.336-A13A17 #1 SMP PREEMPT Sat Dec 12 11:59:08 CST 2026`）。按第 2 轮清单重解包复验全过：3 把 GSI 公钥齐全（1032B×3）、fstab.emmc/mt6893 的 erofs 行均在 ext4 之前（system/vendor/product/mi_ext；system_ext 只有 mt6893 有 —— 底包 emmc 本就没有 system_ext 行，属正常）、cmdline 已追加 `androidboot.selinux=enforcing androidboot.init_fatal_reboot_target=normal`、ramdisk 条目 925。打包日志的 `unknown/unsupported ASN.1 DER tag: 0x00` 来自 magiskboot 解析底包 vbmeta，无害。
+3. **删 `~/chopin-a17`**：已删（2.0G 无 .git 快照；旧机器日志在 `backup/chopin-a17-logs-20261212.tar.gz`）。
+
+### 其它发现
+
+- 工作区里未暂存的 HANDOFF 改动 = 全文件 LF→CRLF 转换 + 72 行实质新增（`git diff -w` 看 72 行即可），别被 246/174 的表面 diff 吓到。
+- 待办只剩：**push**（本地领先远端 4 commit，等用户发话）与 A17 实机测试。
+
+## 第 13 轮（2026-12-12 下午）：修了三只虫（用户分工：改码/编译分开）
+
+- `2aa32b85d` **modpost const 警告清零**：4.14 的 `scripts/mod/modpost.c match()` 把
+  `here` 和 `bare` 挤在同一声明行，新 glibc 的 `strstr` 返回带 const 指针 → 每次 HOSTCC
+  都咬一条 warning。拆开声明为 `const char *here`（只用于 NULL 比较）。已独立 stub
+  编译对照：旧代码复现 1 条、新代码 0 条（本机 gcc/glibc 即构建日志同款）。
+- `cfbe93c2e` **删孤儿符号 HMX_DB_MTK**：全树零引用（Kconfig-only，Dragon Board 测试遗留），
+  `conf --alldefconfig` 全树解析 rc=0、解析产物中已无该符号。
+- `63feacd37` **打包链路补两只同款静默失效虫**（与空 ramdisk 虫同类）：
+  1. 没编译就打包（菜单 3）→ cp 失败但 kernel 残留底包内核 → repack 照样成功出**旧内核**包。
+     现在先查 `out/.../Image` 非空，版本串读不出也 abort。
+  2. abort 会留下 `boot/tmp_$$` 残留（第 2 轮曾手工清 8 个）→ pack 开始时先扫 `tmp_*`。
+- HANDOFF（未提交的那份）：CRLF 全文件转换 + 72 行实质新增 + 本轮补记，`git diff -w` 看实质内容。
+- 注意：out/ 当前是被我实验搞坏的中间态（syncconfig 失败），**build.sh 开头 `rm -rf out/` 会全部重置，不影响你的编译**。
+- 已知未修（有意不动）：BPF helper 126/158 缺实现（等实机验证手段）；modpost 之外无其他 warning。
+- 环境纠偏：这台新机器的发行版实际是 **Arch Linux**（`wsl -l` 里叫 `archlinux`，`/etc/os-release`=Arch），文档里所有 "Ubuntu-24.04" 的说法作废；root 通道 = `wsl -d archlinux -u root`。ruker 的 sudo 密码已重置并实测可用；`~/.chopin_kernel_setup_done` 已创建，build.sh 不再触发 sudo apt。
+
+### 密码重置记录（2026-12-12）
+
+- sudo 密码已重置为用户指定值（Windows 侧 `wsl.exe -d archlinux -u root chpasswd`）。
+- **本 WSL 实际发行版是 archlinux，不是 Ubuntu-24.04** —— 旧机器时代文档里的 `wsl -d Ubuntu-24.04` 全部作废，用 `wsl -d archlinux`。
+
+## 第 14 轮（2026-12-12 下午）：A13A17 已刷入实机 —— 全链路验证通过
+
+### 刷机
+- 包：`release/boot-universal-Clang14-20261212_131421.img`（内核 `4.14.336-A13A17` 13:04 构建，0 warning 0 error，BTF 正常；modpost 修复在真实构建里生效）。
+- 刷前复验全过：3 把 GSI 公钥、erofs 行在 ext4 前、cmdline 追加、925 条目。
+- `fastboot flash boot_a`：Sending OKAY 4.7s / Writing OKAY 0.4s → `fastboot reboot` → **t=25s adb 回来，无 bootloop**。
+- 验证：`uname -r` = `4.14.336-A13A17`；`su -c id` = `uid=0 … context=u:r:ksu:s0`（KSU 引擎在新内核正常）。
+
+### 本机刷机链路（新机器专属事实，下回直接用）
+- **Windows fastboot 驱动没装**：手机进 fastboot（18D1:D00D）后 Windows 枚举成 Error 状态。改 Google USB driver r13 的 INF 加 D00D 硬件 ID 的方案**行不通**——改 INF 破坏 WHQL 签名，pnputil 报「哈希值不在目录文件中」（日志在 `C:\Android\usbdrv\install.log`）。
+- **正确姿势 = usbipd 直通 + WSL 原生 fastboot**：
+  ```powershell
+  usbipd bind --busid 1-2     # 需 UAC，一次
+  ```
+  ```bash
+  usbipd attach --wsl --busid 1-2
+  sudo fastboot devices && sudo fastboot flash boot_a <img> && sudo fastboot reboot
+  ```
+  Arch 里 `android-tools` 已装（fastboot 37.0.1）。Windows 侧 adb/fastboot 在 `C:\Android\Sdk\platform-tools\`。
+- 当前 USB 仍 attach 在 WSL（WSL adb 可用）；还给 Windows：`usbipd detach --busid 1-2`。
+- 镜像副本：`C:\Android\boot_flash.img`（可删）。
+
+### 现场状态与注意
+- `getenforce` = **Enforcing**（不是 bug）：`/data/adb/ksu/.permissive` flag 在 12-07 的 KSU 重装后丢了，persist worker 读不到 → 不恢复 → 正确行为。想要宽容模式：管理器开关一开，flag 重写、重启保持。
+- Enforcing 下 `su -c dmesg` 会被 SELinux 拦（`klogctl: Permission denied`）——pstore 排障路径不受影响。
+- 回退底包在位：`boot/boot.img`（md5 97890d36… 已核对）。
+
+## 第 15/16 轮（2026-12-12 下午）：zstd 压缩落地 + sched_setattr uclamp uapi —— 全部实机验证通过
+
+### 结果
+- **Zstd2 = 4.14.336-Zstd2 已刷已验**（release/boot-universal-Zstd2-20261212_153749.img）：
+  - `comp_algorithm` = `lzo deflate lz4hc [zstd]` —— C5（不编 lz4）让 vendor rc 的 lz4 写入失败，**zstd 成为长期默认**。
+  - `uclamp_test` **11/11 PASS**（/data/local/tmp/uclamp_test5）：设置/回读(OPP 吸附 512→558、768→784)/min>max 拒绝且无副作用/VER0+clampflag 拒绝/跨用户 EPERM/KEEP_POLICY/复位。
+  - FPSGO 管线节点健在（/proc/perfmgr/boost_ctrl/eas_ctrl/current_fg_uclamp_min 等）；dmesg 0 Oops/Panic；bootreason 正常。
+- 期间一次 USB 掉线（2717:ff08）是**慢枚举不是 bootloop**：uptime 600s+ 稳定、pstore 无崩溃。
+- **测试程序三连坑（已修入 tools/uclamp_test.c，34b4a0617）**：①arm64 syscall 号是 274/275（asm-generic），不是 314/315；②`sched_nice` 是 32 位，手写 64 位会让整个布局错位 4 字节（内核报 -E2BIG 是正确行为）；③请求值会被 `CONFIG_UCLAMP_MAP_OPP` 吸附到真实 OPP 容量点，断言要测范围不测精确值。
+
+### 提交序列（本轮全部）
+`ef0258377`(后端) → `7d4e1d99c`(默认 zstd) → `59401c1ef`(不编 lz4) → `c8599bfe3`(uclamp uapi) → `9b7474913`(docs) → `34b4a0617`(test 修复) → sched_plus.h 死代码清理（SCHED_ENHANCED_ATTR/sched_setattr_enhanced，零引用）。
+
+### 遗留 / 边界
+- **zstd vs lz4 压缩率对比**：lz4 基线已有（Zstd1 时代 4.3:1，80MB→19.8MB）；zstd 需要自然使用量积累后看 mm_stat 比值（8GB RAM 下人为造压会触发 LMK，不划算）。等一天日常使用再采样即可。
+- `cpu.uclamp.*` cgroup 文件在当前 CONFIG_SCHED_TUNE=y 下由 schedtune 的 util.min/max 承担（老引擎设计）；主线上游 cgroup 接口要等 SCHED_TUNE 退场，本轮不做。
+- `SCHED_FLAG_DL_OVERRUN(0x04)` 有意未定义（4.14 deadline 核心无法投递 overrun）。
+- 排障口诀新增：**MIUI user 版对 su 域 neverallow 级限制**——/sys/block/zram0/* 写、swapon、mkswap 在 permissive 下也拒；zram 重配只能内核侧/重启。
+
+## 第 17 轮（2026-12-12 傍晚）：驱动维护 —— WLAN 模块构建链补齐
+
+### 做了什么
+- **本机链路断点**：CI 会编 `wmt_chrdev_wifi.ko` + `wlan_drv_gen4m.ko`（recovery 加载用），本地 build.sh 从不编模块，「把 WLAN 编成模块」只对 CI 产物成立。
+- `build.sh` 新增 `build_wlan_modules()`（提交 `da0ad6ae7`）：同一 out/ 树里 `make M=drivers/misc/mediatek/connectivity WLAN_DRV_MODULES=1 modules` → vermagic 与 `out/include/config/kernel.release` 硬校验 → 归档 `release/wlan-modules/`（含 modules.dep，strip --strip-debug 后 65MB→4.9MB，strip 后复验 vermagic）。接入菜单 1/2，新增菜单 6（仅编模块）。
+- 实测：Zstd2 同源 out/ 编出两 .ko，vermagic = `4.14.336-Zstd2 SMP preempt mod_unload modversions aarch64`，菜单 6 全链路 rc=0。
+
+### 踩到的坑（都写进 build.sh 注释了）
+1. **`CC=` 必须走 make 命令行**：这棵树 `Makefile:383` 的 `CC = $(CROSS_COMPILE)gcc` 是普通赋值，**会覆盖环境变量**——`env CC="ccache clang-14"` 传进去等于没传，整个模块构建静默改用 gcc 4.9，报「GCC too old」。build.sh 主构建一直没踩到是因为它传的就是命令行参数。
+2. **compat-bin 链接修复**（工具链目录，不在仓库）：`aarch64-linux-gnu-gcc` / `arm-linux-gnueabi-gcc` 原来链到旧机器的 Python wrapper，wrapper 找 `real-<name>` 又对不上命名 → FileNotFoundError。已改为直接 symlink 到 `toolchains/aarch64-linux-android-4.9/bin/real-aarch64-linux-android-gcc`（arm 同理）。
+3. M= 构建会顺带产出 `conninfra.ko`（kbuild 把 M 目录的 obj-y 当模块编）——**不要装它**（内核里 conninfra 是内建的，装模块会踩 b756982fc 记录过的重复注册/SeverError）；recovery 只装两个 WLAN .ko。
+
+### 验证边界（如实）
+- **正常开机系统上不可 insmod**（内建驱动占用字符设备，已知会 SError）；运行期验证只能在 recovery/TWRP 场景做，本轮只完成静态配套验证（同构建 Module.symvers + vermagic 匹配 + strip 后复验）。
+- 下次完整构建（菜单 1/2）会自动产出配套 .ko；recovery 打包（`recovery/make-prebuilt.sh`）用 `release/wlan-modules/` 里的三个文件即可。
+
+## 第 18 轮（2026-12-12 晚）：驱动维护续 —— 配置硬修清理 + 警告体检
+
+- `8e8e7768f` **build.sh 的 6 条 sed 全删**：干净 chopin_defconfig 实测，PANIC_ON_OOPS/PANIC_TIMEOUT/AEE_IPANIC 已由 defconfig 行压住，COMMON_CLK_MT8168/MT8183/PINCTRL_MT8183 连符号都不存在（ARCH_MEDIATEK 未开 + 缺源文件）。sed 改为 fail-loud 断言（谁把缺源驱动打开就 abort），产物 .config 无任何行为变化。
+- `3a37e0438` **types.h 注释修复**：第 16 轮 U1 编辑把 sched_attr 文档注释的 `/*` 开头重复插入（-Wcomment + 文档被吞），警告体检抓到并修掉。
+- **警告体检方法**（以后照做）：`rm out/<file>.o && make O=out <file>.o CC=clang-14 KCFLAGS=""`（全量构建姿势，真实 include 路径，开警告只编单点）。已检：`fs/ext4/sysfs.c`、`drivers/watchdog/mediatek/wdk/wd_api.c`、`kernel/sched/core.c`（修后）、WLAN `plat_priv.c` —— 全部零警告。
+- **教训：不要在本机整树开警告重编**——KCFLAGS 一变 ccache 全部未命中 → 全量编译，3.8G 内存 -j4 直接 OOM（错误只有 `Error 2`、无编译诊断 = 编译器被 SIGKILL）。中止即可，out/ 留给下次 build.sh 的 rm -rf 重置。
+- 无运行期改动（.config 与内核行为均未变），**无需重新刷机**。
+
+## 第 19 轮（2026-12-12 夜）：内核/驱动体检 + 打包链路加固
+
+用户要求“检查内核和驱动问题”，随后要求“修复所有 bug，用我的 GitHub 账号上传仓库，都提交”。
+
+### 体检结论
+
+- 最新 LOS1 全量构建 0 error / 0 warning；Image 45,242,384 B，BTF 正常。
+- boot.img（4 把 AVB key / ext4+erofs 全引用）、AK3、WLAN 模块 vermagic、GSI testkey 全部复验通过。
+- 无会导致编译失败、内核崩溃或核心驱动不可用的硬伤；问题集中在 1 个 WLAN 功能缺口、1 个 AK3 安全缺口、几处静默失效与文档偏差。
+
+### 修复（已提交）
+
+- `a2049683d` **WLAN MCIF/MDDP 变成真 Kconfig 符号**：defconfig 的两行原先没有 Kconfig 定义，被静默丢弃，gen4m 永远按 `CFG_...=0` 编。现在在 `connectivity/Kconfig` 定义为 bool（`depends on MTK_COMBO`），defconfig 保持 y。实测 `out/.config` 两项为 y，gen4m 对象带 `CFG_MTK_MCIF_WIFI_SUPPORT=1` / `CFG_MTK_MDDP_WH_SUPPORT=1`。
+- 同一提交清掉 5 个死 defconfig 符号：`MALI_MIDGARD`/`_DVFS`/`_DEVFREQ`（GPU 实际走 `MTK_GPU_VERSION="mali valhall r32p1"`，`kbase` 仍在 Image；bifrost Kconfig 未 source）、`SIMTRAY_STATUS`、`EROFS_FS_CLUSTER_PAGE_LIMIT`（全树无定义）。
+- `9b231a6a7` **zram 注释纠偏**：lz4 已由 `59401c1ef` 关掉，备选只剩 lzo/deflate/lz4hc。
+- `2b3641438` **build.sh LOS/AK3 落地 + 加固**：
+  1. AK3 模板固定到 `41f04bdb`（2026-10-27 master），不再跟随上游漂移；
+  2. `do.devicecheck=1` + `device.name1=chopin`，AK3 不再能刷入别的设备；
+  3. `pack_img` / `pack_ak3` 都校验 Image 内嵌 `Linux version` 与 `kernel.release` 一致；
+  4. ramdisk 重压后按 `scripts/avb_keys/*.avbpubkey` 全量校验（原为硬编码 q/r/s）；
+  5. 菜单 8 交互式提示 LOS_BASE，非交互仍 fail-loud；
+  6. `add_avb_key_ref` 跳过注释行、支持空 `avb_keys=`（单测：注释不动、重复调用幂等、空值补成 `/avb/key`）。
+- `abf58364d` **新增 `tools/avbkeys/extract_vbmeta_pubkey.py`**：从 GSI 的 AVB footer/header 抽公钥，只读 footer/header/pubkey。对 LOS24 EXT4 GSI 实测：520B / RSA2048 / sha1 `cdbb7717…`，与仓库 key 逐字节一致。
+- `1de05606e` **纳入 `scripts/avb_keys/aosp-testkey.avbpubkey`**（之前未跟踪，重新 clone 会丢）。
+- `bb5988c04` **LOS 文档纠偏**：`WLAN_DRV_BUILD_IN` 是 Makefile export 不是 Kconfig；KVM 源码在树内、缺的是 defconfig+实机验证；菜单 8 会提示路径；记录 MCIF/MDDP 修复与 Wi-Fi 复测要求。
+- 本提交 **HANDOFF 行尾统一为 LF**（原文件 CRLF/LF 混合），并把第 13～19 轮一起补记；`git diff --ignore-cr-at-eol` 可看实质内容。
+
+### 验证（本机实跑）
+
+- 全量构建 `full_20261212_184702.log`：rc=0，0 error / 0 warning；release `4.14.336-LOS1`；Image 45,242,384 B；BTF 正常。
+- `out/.config`：MCIF/MDDP=y；5 个死符号已消失。
+- WLAN 模块：`wlan_drv_gen4m.ko` 4,905,488 B、`wmt_chrdev_wifi.ko` 86,448 B；vermagic 均 `4.14.336-LOS1`。
+- `release/boot-universal-LOS1-20261212_190619.img`：header v2；ramdisk 内 4 把 AVB key；`fstab.emmc/mt6893` 的 ext4+erofs 行全引用；cmdline 与 DSU 预期一致；内核 19:01:40。
+- `release/AnyKernel3-chopin-los-LOS1-20261212_190822.zip`：固定模板（文件时间 2026-10-27）；`do.devicecheck=1`、`device.name1=chopin`；`Image.gz` 版本串 `4.14.336-LOS1`。
+- 菜单 8 以 stock `boot/boot.img` 为底包自检：rc=0，`✅ 复验：ramdisk/dtb/cmdline 与底包逐字节一致，内核已替换`（测试产物已删）。
+- 菜单 8 无 LOS_BASE 非交互：正确 abort rc=1。
+- AVB 提取脚本：GSI 重抽 key 与仓库 key `cmp` 一致。
+
+### 边界 / 待办
+
+- **设备未连接**（`adb devices` 为空），运行期未测。本轮唯一行为变化是 MCIF/MDDP 从“被静默关掉”变为“按 defconfig 打开”，**首次刷入必须复测 Wi-Fi / 热点 / 投屏**；异常时删掉 `a2049683d` 里的两个 defconfig 行即可回到旧行为。
+- LOS 23.2/24 首次实机启动仍未做；DSU 安装会清数据，等用户确认。
+- 旧产物 `boot-universal-LOS1-...173806.img` / `AnyKernel3-...174101.zip` 保留（已实机验证过的版本），新产物用 190619/190822。
