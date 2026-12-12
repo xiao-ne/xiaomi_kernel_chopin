@@ -139,6 +139,8 @@ SUSFS v2.0.0 NON-GKI）。管理器 versionCode 必须 **≤ 33305**，否则管
 | KSU 子模块健壮性 | 检测坏 gitlink（原脚本只在 `.git` 缺失时才报错，坏链接会静默通过）、处理 shallow 历史、相对 `build.sh` 定位内核树 | `50c39313e` `24f172dd1` |
 | 产物只留最新 | release 目录不再堆积 | `14079dc8b` `ec5fbe778` |
 | 其他 | 恢复 `build.sh` 可执行位、忽略 `build_fix_*.log`、把辅助脚本折进 `build.sh` | `7e621f4b9` `4960ad0a9` `6a62d50df` |
+| 配置硬修收编 | 6 条 sed 全删：PANIC_ON_OOPS/TIMEOUT、AEE_IPANIC 已由 defconfig 行压住，MT81xx 时钟/pinctrl 符号在 ARCH_MEDIATEK 未开时不存在；改为 fail-loud 断言（谁打开缺源驱动谁 abort），产物 .config 零变化 | `8e8e7768f` |
+| 警告体检 | KCFLAGS=-w 掩盖一切；对目标 .o 单点 `KCFLAGS=""` 重编检查。抓到并修复 types.h 注释重复（`3a37e0438`）；ext4/wd_api/core/sched、WLAN plat_priv 均零警告。整树开警告在本机会 OOM，禁止 | `3a37e0438` |
 
 ## 六、刷机与排查经验（不进代码，但每次都要用）
 
