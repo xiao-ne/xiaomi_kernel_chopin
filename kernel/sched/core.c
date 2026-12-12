@@ -1751,40 +1751,74 @@ static void uclamp_fork(struct task_struct *p, bool reset)
 }
 
 static struct task_struct *find_process_by_pid(pid_t pid);
-int set_task_util_min(pid_t pid, unsigned int util_min)
+
+/**
+ * __util_clamp_set: apply a per-task utilization clamp value
+ * @p: the target task (must hold a task reference)
+ * @clamp_id: UCLAMP_MIN or UCLAMP_MAX
+ * @clamp_value: requested clamp value (0..1024)
+ *
+ * Shared core of the legacy set_task_util_{min,max}() API and the
+ * sched_setattr() SCHED_FLAG_UTIL_CLAMP_* path. The clamp value is rounded
+ * to a real OPP capacity (CONFIG_UCLAMP_MAP_OPP) and checked against the
+ * opposite clamp. Takes a sleeping mutex, so callers must not hold RCU.
+ *
+ * Return: 0 on success, -EINVAL for an out-of-range clamp.
+ */
+static int __util_clamp_set(struct task_struct *p, unsigned int clamp_id,
+			    unsigned int clamp_value)
 {
-	unsigned int upper_bound;
-	struct task_struct *p;
+	unsigned int bound;
 	int ret = 0;
 
 	if (!opp_capacity_tbl_ready)
 		init_opp_capacity_tbl();
 
-	util_min = find_fit_capacity(util_min);
+	clamp_value = find_fit_capacity(clamp_value);
 
 	mutex_lock(&uclamp_mutex);
 	rcu_read_lock();
-	p = find_process_by_pid(pid);
 
-	if (!p) {
-		ret = -ESRCH;
-		goto out;
+	if (clamp_id == UCLAMP_MIN) {
+		bound = p->uclamp[UCLAMP_MAX].value;
+		if (clamp_value > bound) {
+			ret = -EINVAL;
+			goto out;
+		}
+	} else {
+		bound = p->uclamp[UCLAMP_MIN].value;
+		if (clamp_value < bound || clamp_value > 1024) {
+			ret = -EINVAL;
+			goto out;
+		}
 	}
 
-	upper_bound = p->uclamp[UCLAMP_MAX].value;
-
-	if (util_min > upper_bound || util_min < 0) {
-		ret = -EINVAL;
-		goto out;
-	}
-
-	p->uclamp[UCLAMP_MIN].user_defined = true;
-	uclamp_group_get(p, NULL, &p->uclamp[UCLAMP_MIN],
-			UCLAMP_MIN, util_min);
+	p->uclamp[clamp_id].user_defined = true;
+	uclamp_group_get(p, NULL, &p->uclamp[clamp_id],
+			clamp_id, clamp_value);
 
 out:
 	rcu_read_unlock();
 	mutex_unlock(&uclamp_mutex);
+
+	return ret;
+}
+
+int set_task_util_min(pid_t pid, unsigned int util_min)
+{
+	struct task_struct *p;
+	int ret = -ESRCH;
+
+	rcu_read_lock();
+	p = find_process_by_pid(pid);
+	if (p)
+		get_task_struct(p);
+	rcu_read_unlock();
+
+	if (p) {
+		ret = __util_clamp_set(p, UCLAMP_MIN, util_min);
+		put_task_struct(p);
+	}
 
 	return ret;
 }
@@ -1806,38 +1840,19 @@ EXPORT_SYMBOL(set_task_util_min_pct);
 
 int set_task_util_max(pid_t pid, unsigned int util_max)
 {
-	unsigned int lower_bound;
 	struct task_struct *p;
-	int ret = 0;
+	int ret = -ESRCH;
 
-	if (!opp_capacity_tbl_ready)
-		init_opp_capacity_tbl();
-
-	util_max = find_fit_capacity(util_max);
-
-	mutex_lock(&uclamp_mutex);
 	rcu_read_lock();
 	p = find_process_by_pid(pid);
-
-	if (!p) {
-		ret = -ESRCH;
-		goto out;
-	}
-
-	lower_bound = p->uclamp[UCLAMP_MIN].value;
-
-	if (util_max < lower_bound || util_max > 1024) {
-		ret = -EINVAL;
-		goto out;
-	}
-
-	p->uclamp[UCLAMP_MAX].user_defined = true;
-	uclamp_group_get(p, NULL, &p->uclamp[UCLAMP_MAX],
-			UCLAMP_MAX, util_max);
-
-out:
+	if (p)
+		get_task_struct(p);
 	rcu_read_unlock();
-	mutex_unlock(&uclamp_mutex);
+
+	if (p) {
+		ret = __util_clamp_set(p, UCLAMP_MAX, util_max);
+		put_task_struct(p);
+	}
 
 	return ret;
 }
@@ -5351,6 +5366,10 @@ static void __setscheduler_params(struct task_struct *p,
 {
 	int policy = attr->sched_policy;
 
+	/* SCHED_FLAG_KEEP_PARAMS: leave nice/priority/deadline untouched */
+	if (attr->sched_flags & SCHED_FLAG_KEEP_PARAMS)
+		return;
+
 	if (policy == SETPARAM_POLICY)
 		policy = p->policy;
 
@@ -5444,8 +5463,7 @@ recheck:
 			return -EINVAL;
 	}
 
-	if (attr->sched_flags &
-		~(SCHED_FLAG_RESET_ON_FORK | SCHED_FLAG_RECLAIM))
+	if (attr->sched_flags & ~SCHED_FLAG_ALL)
 		return -EINVAL;
 
 	/*
@@ -5540,11 +5558,17 @@ recheck:
 	 * but store a possible modification of reset_on_fork.
 	 */
 	if (unlikely(policy == p->policy)) {
-		if (fair_policy(policy) && attr->sched_nice != task_nice(p))
+		if (fair_policy(policy) &&
+		    !(attr->sched_flags & SCHED_FLAG_KEEP_PARAMS) &&
+		    attr->sched_nice != task_nice(p))
 			goto change;
-		if (rt_policy(policy) && attr->sched_priority != p->rt_priority)
+		if (rt_policy(policy) &&
+		    !(attr->sched_flags & SCHED_FLAG_KEEP_PARAMS) &&
+		    attr->sched_priority != p->rt_priority)
 			goto change;
-		if (dl_policy(policy) && dl_param_changed(p, attr))
+		if (dl_policy(policy) &&
+		    !(attr->sched_flags & SCHED_FLAG_KEEP_PARAMS) &&
+		    dl_param_changed(p, attr))
 			goto change;
 
 		p->sched_reset_on_fork = reset_on_fork;
@@ -5693,7 +5717,54 @@ EXPORT_SYMBOL_GPL(sched_setscheduler);
 
 int sched_setattr(struct task_struct *p, const struct sched_attr *attr)
 {
-	return __sched_setscheduler(p, attr, true, true);
+	unsigned int clamp_flags = attr->sched_flags & SCHED_FLAG_UTIL_CLAMP;
+	int retval;
+
+	if (clamp_flags) {
+		/*
+		 * Validate up-front so an invalid clamp request leaves the
+		 * task's policy and its existing clamps completely untouched.
+		 */
+		if (attr->sched_util_min > attr->sched_util_max)
+			return -EINVAL;
+		if (attr->sched_util_max > SCHED_CAPACITY_SCALE)
+			return -EINVAL;
+
+		/*
+		 * Match the setscheduler permission rules: changing another
+		 * user's task needs CAP_SYS_NICE (self-clamping is free).
+		 */
+		if (p != current && !uid_eq(current_euid(), task_euid(p)) &&
+		    !capable(CAP_SYS_NICE))
+			return -EPERM;
+	}
+
+	retval = __sched_setscheduler(p, attr, true, true);
+	if (retval)
+		return retval;
+
+	/*
+	 * Only the clamps flagged with SCHED_FLAG_UTIL_CLAMP_* are touched;
+	 * unflagged clamps keep their current value so that a policy-only
+	 * sched_setattr() cannot disturb boosts set through the legacy
+	 * per-task API or through schedtune.
+	 *
+	 * Applied after the policy change on purpose: the clamp engine is
+	 * serialized by uclamp_mutex and cannot run while __sched_setscheduler()
+	 * holds pi_lock.
+	 */
+	if (clamp_flags & SCHED_FLAG_UTIL_CLAMP_MIN) {
+		retval = __util_clamp_set(p, UCLAMP_MIN, attr->sched_util_min);
+		if (retval)
+			return retval;
+	}
+	if (clamp_flags & SCHED_FLAG_UTIL_CLAMP_MAX) {
+		retval = __util_clamp_set(p, UCLAMP_MAX, attr->sched_util_max);
+		if (retval)
+			return retval;
+	}
+
+	return retval;
 }
 EXPORT_SYMBOL_GPL(sched_setattr);
 
@@ -5797,6 +5868,15 @@ static int sched_copy_attr(struct sched_attr __user *uattr, struct sched_attr *a
 		return -EFAULT;
 
 	/*
+	 * Utilization clamps are carried by SCHED_ATTR_SIZE_VER1 fields:
+	 * reject a VER0-sized request that tries to set them rather than
+	 * silently acting on garbage.
+	 */
+	if ((attr->sched_flags & SCHED_FLAG_UTIL_CLAMP) &&
+	    size < SCHED_ATTR_SIZE_VER1)
+		return -EINVAL;
+
+	/*
 	 * XXX: Do we want to be lenient like existing syscalls; or do we want
 	 * to be strict and return an error on out-of-bounds values?
 	 */
@@ -5859,13 +5939,20 @@ SYSCALL_DEFINE3(sched_setattr, pid_t, pid, struct sched_attr __user *, uattr,
 
 	if ((int)attr.sched_policy < 0)
 		return -EINVAL;
+	if (attr.sched_flags & SCHED_FLAG_KEEP_POLICY)
+		attr.sched_policy = SETPARAM_POLICY;
 
 	rcu_read_lock();
 	retval = -ESRCH;
 	p = find_process_by_pid(pid);
-	if (p != NULL)
-		retval = sched_setattr(p, &attr);
+	if (likely(p))
+		get_task_struct(p);
 	rcu_read_unlock();
+
+	if (likely(p)) {
+		retval = sched_setattr(p, &attr);
+		put_task_struct(p);
+	}
 
 	return retval;
 }
@@ -6016,6 +6103,18 @@ SYSCALL_DEFINE4(sched_getattr, pid_t, pid, struct sched_attr __user *, uattr,
 		attr.sched_priority = p->rt_priority;
 	else
 		attr.sched_nice = task_nice(p);
+
+#ifdef CONFIG_UCLAMP_TASK
+	/*
+	 * Report the task's requested clamps, but only to user-space that
+	 * passes a VER1-sized struct: sched_read_attr() rejects otherwise-
+	 * non-zero bytes beyond the user's size for old user-space.
+	 */
+	if (size >= SCHED_ATTR_SIZE_VER1) {
+		attr.sched_util_min = p->uclamp[UCLAMP_MIN].value;
+		attr.sched_util_max = p->uclamp[UCLAMP_MAX].value;
+	}
+#endif
 
 	rcu_read_unlock();
 

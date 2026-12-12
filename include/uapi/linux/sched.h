@@ -47,8 +47,30 @@
 
 /*
  * For the sched_{set,get}attr() calls
+ *
+ * Flag values follow the mainline numbering (v5.3+) so that userspace
+ * written for newer kernels keeps working: UTIL_CLAMP_MIN/MAX drive the
+ * per-task utilization clamps through sched_setattr(); KEEP_POLICY and
+ * KEEP_PARAMS leave the existing policy and parameters untouched.
+ * SCHED_FLAG_DL_OVERRUN (0x04 upstream) is deliberately left undefined:
+ * the 4.14 deadline core cannot deliver the overrun notification.
  */
 #define SCHED_FLAG_RESET_ON_FORK	0x01
 #define SCHED_FLAG_RECLAIM		0x02
+#define SCHED_FLAG_KEEP_POLICY		0x08
+#define SCHED_FLAG_KEEP_PARAMS		0x10
+#define SCHED_FLAG_UTIL_CLAMP_MIN	0x20
+#define SCHED_FLAG_UTIL_CLAMP_MAX	0x40
+
+#define SCHED_FLAG_KEEP_ALL	(SCHED_FLAG_KEEP_POLICY |	\
+				 SCHED_FLAG_KEEP_PARAMS)
+
+#define SCHED_FLAG_UTIL_CLAMP	(SCHED_FLAG_UTIL_CLAMP_MIN |	\
+				 SCHED_FLAG_UTIL_CLAMP_MAX)
+
+#define SCHED_FLAG_ALL	(SCHED_FLAG_RESET_ON_FORK	|	\
+			 SCHED_FLAG_RECLAIM		|	\
+			 SCHED_FLAG_KEEP_ALL		|	\
+			 SCHED_FLAG_UTIL_CLAMP)
 
 #endif /* _UAPI_LINUX_SCHED_H */
