@@ -158,12 +158,3 @@ config TOUCHSCREEN_HIMAX_MTK_EMBEDDED_FIRMWARE
 	if you want to use INSPECT, you must set the config.
 	If unsure, not set it.
 	there are some chip type in the code of Himax touch.
-
-config HMX_DB_MTK
-	bool "HIMAX driver test over Dragon Board"
-	depends on TOUCHSCREEN_HIMAX_MTK_COMMON
-	help
-	This enables support for HIMAX COMMON function of HimaxChipsetTs.
-	if you want to use INSPECT, you must set the config.
-	If unsure, not set it.
-	there are some chip type in the code of Himax touch.
