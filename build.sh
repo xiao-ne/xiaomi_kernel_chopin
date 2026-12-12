@@ -114,7 +114,7 @@ build_kernel() {
     echo "📝 详细分析: $detail_log"
     
     # 编译并保存所有输出
-    make O=out -j$(nproc) CC="ccache clang-$CLANG_VERSION" KCFLAGS="-w" $ksu_args Image 2>&1 | tee "$full_log"
+    make O=out -j"${JOBS:-$(nproc)}" CC="ccache clang-$CLANG_VERSION" KCFLAGS="-w" $ksu_args Image 2>&1 | tee "$full_log"
     
     # 检查编译结果
     if [ ${PIPESTATUS[0]} -ne 0 ]; then
