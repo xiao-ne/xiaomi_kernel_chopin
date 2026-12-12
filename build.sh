@@ -67,26 +67,27 @@ build_kernel() {
         make O=out olddefconfig 2>/dev/null
     fi
 
-    # ========== 修复缺失的源文件配置 ==========
-    # 禁用没有源文件的驱动配置
+    # ========== 关键配置硬校验（fail loudly，绝不带病出包） ==========
+    # 缺源文件的驱动（MT8168/MT8183 时钟、MT8183 pinctrl、AEE ipanic）和
+    # panic-on-oops 的关闭现在都由 chopin_defconfig 负责（"is not set" 行），
+    # 这里只做断言。旧版本用 sed 硬改 out/.config，那几条早已是死代码：
+    # 2026-12-12 干净 defconfig 实测，这几个符号要么不满足依赖根本不存在，
+    # 要么已被 defconfig 行压住 —— 再 sed 只是掩盖问题。
     local config="out/.config"
     if [ -f "$config" ]; then
-        sed -i 's/^CONFIG_COMMON_CLK_MT8168=y/# CONFIG_COMMON_CLK_MT8168 is not set/' "$config"
-        sed -i 's/^CONFIG_COMMON_CLK_MT8183=y/# CONFIG_COMMON_CLK_MT8183 is not set/' "$config"
-        sed -i 's/^CONFIG_PINCTRL_MT8183=y/# CONFIG_PINCTRL_MT8183 is not set/' "$config"
-        sed -i 's/^CONFIG_MTK_AEE_IPANIC=y/# CONFIG_MTK_AEE_IPANIC is not set/' "$config"
-        sed -i 's/^CONFIG_PANIC_ON_OOPS=y/# CONFIG_PANIC_ON_OOPS is not set/' "$config"
-        sed -i 's/^CONFIG_PANIC_TIMEOUT=.*/CONFIG_PANIC_TIMEOUT=0/' "$config"
-        sed -i '/^CONFIG_PANIC_ON_OOPS_VALUE=/d' "$config"
-        grep -qx '# CONFIG_PANIC_ON_OOPS is not set' "$config" \
-            || abort "无法关闭 CONFIG_PANIC_ON_OOPS"
+        ! grep -qx 'CONFIG_PANIC_ON_OOPS=y' "$config" \
+            || abort "CONFIG_PANIC_ON_OOPS 被打开了（关机路径需要 oops 不 panic）"
         grep -qx 'CONFIG_PANIC_TIMEOUT=0' "$config" \
-            || abort "无法设置 CONFIG_PANIC_TIMEOUT=0"
+            || abort "配置缺少 CONFIG_PANIC_TIMEOUT=0"
+        ! grep -qE '^CONFIG_COMMON_CLK_MT8168=y|^CONFIG_COMMON_CLK_MT8183=y|^CONFIG_PINCTRL_MT8183=y' "$config" \
+            || abort "缺源文件的 MT81xx 时钟/pinctrl 驱动被打开了，编译必失败"
+        ! grep -qx 'CONFIG_MTK_AEE_IPANIC=y' "$config" \
+            || abort "MTK_AEE_IPANIC 被打开了（缺源文件）"
         grep -qx 'CONFIG_DEBUG_INFO_BTF=y' "$config" \
             || abort "配置缺少 CONFIG_DEBUG_INFO_BTF=y"
         grep -qx 'CONFIG_KSU=y' "$config" \
             || abort "配置缺少 CONFIG_KSU=y"
-        echo "  缺失源文件、panic 和 BPF 兼容配置已修正"
+        echo "  关键配置校验通过（panic/oops、缺源驱动、BTF、KSU）"
     fi
 
     command -v "clang-$CLANG_VERSION" >/dev/null 2>&1 \
