@@ -45,7 +45,7 @@ static DEFINE_MUTEX(zram_index_mutex);
 
 static int zram_major;
 static struct zram *zram_devices;
-static const char *default_compressor = "lz4"; // 优化批1: lz4 faster/less CPU than lzo (CONFIG_CRYPTO_LZ4)
+static const char *default_compressor = "zstd"; // 优化批3: zstd ratio ~2x lz4, MT6891 有算力余量 (批1 的 lz4 仍是编译进内核的备选)
 
 /* Module params (documentation at end) */
 static unsigned int num_devices = 1;
