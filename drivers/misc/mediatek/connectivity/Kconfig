@@ -3,6 +3,20 @@ config MTK_COMBO
 	help
 	  MTK connectivity combo chip driver for MT66xx
 
+config MTK_MCIF_WIFI_SUPPORT
+	bool "MediaTek MCIF Wi-Fi support"
+	depends on MTK_COMBO
+	help
+	  Compile the MCIF Wi-Fi paths in the gen4m driver. The driver
+	  Makefile turns this into CFG_MTK_MCIF_WIFI_SUPPORT.
+
+config MTK_MDDP_WH_SUPPORT
+	bool "MediaTek MDDP white-list support"
+	depends on MTK_COMBO
+	help
+	  Compile the MDDP white-list paths in the gen4m driver. The driver
+	  Makefile turns this into CFG_MTK_MDDP_WH_SUPPORT.
+
 #
 # MTK Combo Chip Selection
 #
