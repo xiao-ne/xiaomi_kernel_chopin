@@ -348,6 +348,75 @@ add_erofs_to_fstab() {
     rm -f "$tmp_fstab"
 }
 
+# LOS 打包复验：ramdisk、dtb、cmdline 必须与底包逐字节一致，内核必须已经换掉。
+# 这是给“只换内核”模式兜底的 —— 这类脚本补丁只有重跑并解包复验产物才算验证过。
+_verify_los_repack() {
+    local base="$1" out="$2"
+    local mb="$KERNEL_DIR/boot/magiskboot"
+    [ -x "$mb" ] || { echo "❌ 复验：缺少可执行的 $mb"; return 1; }
+
+    local w1 w2 rc=0 f info1 info2 cmd1 cmd2
+    w1=$(mktemp -d) || return 1
+    w2=$(mktemp -d) || { rm -rf "$w1"; return 1; }
+    info1=$( cd "$w1" && "$mb" unpack "$base" 2>&1 ) \
+        || { echo "❌ 复验：底包解包失败"; rm -rf "$w1" "$w2"; return 1; }
+    info2=$( cd "$w2" && "$mb" unpack "$out" 2>&1 ) \
+        || { echo "❌ 复验：产物解包失败"; rm -rf "$w1" "$w2"; return 1; }
+
+    for f in ramdisk.cpio dtb; do
+        if [ -f "$w1/$f" ] || [ -f "$w2/$f" ]; then
+            if ! cmp -s "$w1/$f" "$w2/$f" 2>/dev/null; then
+                echo "❌ 复验：$f 与底包不一致"
+                rc=1
+            fi
+        fi
+    done
+
+    # header v2 的 cmdline 内嵌在 boot header 里，magiskboot 不会落成 cmdline 文件，
+    # 只能从 unpack 的信息输出里解析。不比对就等于漏掉“只换内核”最关键的一条。
+    cmd1=$(printf '%s\n' "$info1" | sed -n 's/^CMDLINE *\[\(.*\)\]$/\1/p' | head -1)
+    cmd2=$(printf '%s\n' "$info2" | sed -n 's/^CMDLINE *\[\(.*\)\]$/\1/p' | head -1)
+    if [ "$cmd1" != "$cmd2" ]; then
+        echo "❌ 复验：cmdline 与底包不一致"
+        echo "    底包: [$cmd1]"
+        echo "    产物: [$cmd2]"
+        rc=1
+    fi
+    if [ -f "$w1/kernel" ] && [ -f "$w2/kernel" ] && cmp -s "$w1/kernel" "$w2/kernel"; then
+        echo "❌ 复验：产物内核与底包完全相同（Image 没有被替换）"
+        rc=1
+    fi
+
+    rm -rf "$w1" "$w2"
+    if [ "$rc" -eq 0 ]; then
+        echo "  ✅ 复验：ramdisk/dtb/cmdline 与底包逐字节一致，内核已替换"
+    fi
+    return $rc
+}
+
+# 在 fstab 行的 avb_keys= 列表末尾追加一把公钥（按行幂等，保留文件权限）。
+# avb_keys 是冒号分隔列表；fs_mgr 会按顺序尝试每把钥匙，追加 testkey 不会影响
+# 原有 q/r/s GSI 公钥的校验路径。
+add_avb_key_ref() {
+    local fstab_file="$1" key_name="$2" tmp
+    tmp=$(mktemp) || return 1
+    awk -v key="$key_name" '
+        # 注释行不注入（grep -q avb_keys= 也会命中注释里的示例）
+        $0 ~ /^[[:space:]]*#/ { print; next }
+        {
+            if ($0 ~ /avb_keys=/ && index($0, "/avb/" key) == 0) {
+                match($0, /avb_keys=[^, ]*/)
+                value = substr($0, RSTART, RLENGTH)
+                sep = (substr(value, length(value)) == "=") ? "" : ":"
+                $0 = substr($0, 1, RSTART + RLENGTH - 1) sep "/avb/" key substr($0, RSTART + RLENGTH)
+            }
+            print
+        }
+    ' "$fstab_file" > "$tmp" || { rm -f "$tmp"; return 1; }
+    cat "$tmp" > "$fstab_file" || { rm -f "$tmp"; return 1; }
+    rm -f "$tmp"
+}
+
 pack_img() {
     local img_dir="$KERNEL_DIR/out/arch/arm64/boot"
     local boot_dir="$KERNEL_DIR/boot"
@@ -371,6 +440,20 @@ pack_img() {
     if [ -n "${SKYWARD_BASE:-}" ]; then
         base_img="$SKYWARD_BASE"
         skyward_mode=1
+    fi
+    # LOS_BASE：LineageOS 原版 boot.img（chopin LOS 23.2 port）。语义与 Skyward
+    # 相同 —— ramdisk/cmdline/dtb 全部沿用底包，只换内核；但额外保证：
+    #   1) 不做 stock 模式的 fstab/AVB/selinux 修补（LOS ramdisk 自带 erofs 行
+    #      和 q/r/s AVB 公钥，再补会重复/改错）；
+    #   2) 不把 out/ 下的 dtb/dtbo 覆盖进 boot.img（LOS 的 dtb 来自它自己内核树，
+    #      和设备上其它分区/固件配套）。
+    local los_mode=0
+    if [ -n "${LOS_BASE:-}" ]; then
+        [ -f "$LOS_BASE" ] || abort "LOS_BASE=$LOS_BASE 不存在"
+        [ "$skyward_mode" = "1" ] && warn "同时设置了 LOS_BASE 与 SKYWARD_BASE，按 LOS 模式处理"
+        base_img="$LOS_BASE"
+        los_mode=1
+        skyward_mode=0
     fi
     # _base_is_stock：0 = 原厂 user ramdisk（进入适配模式），1 = 其他镜像。
     _base_is_stock() {
@@ -398,7 +481,10 @@ pack_img() {
         rm -rf "$_work"
         return 0
     }
-    if [ "$skyward_mode" = "1" ]; then
+    if [ "$los_mode" = "1" ]; then
+        _base_ok "$base_img" || abort "LOS_BASE=$base_img 不是可解包的 boot image（LOS 的 boot.img 必须带 ramdisk）"
+        ok "LOS 模式：ramdisk/cmdline/dtb 全部取自 $base_img，只替换内核"
+    elif [ "$skyward_mode" = "1" ]; then
         _base_ok "$base_img" || abort "SKYWARD_BASE=$base_img 不是可解包的 boot image"
         ok "Skyward 模式：ramdisk 与 cmdline 取自 $base_img，只替换内核"
     elif [ "${FORCE_BASE_IMG:-0}" = "1" ]; then
@@ -426,22 +512,30 @@ pack_img() {
     [ -s "$img_dir/Image" ] \
         || abort "out/arch/arm64/boot/Image 不存在或为空 —— 先编译（菜单 1/2）再打包"
     [ -f "$img_dir/Image.gz" ] && cp "$img_dir/Image.gz" kernel || cp "$img_dir/Image" kernel
-    [ -f "$img_dir/dtb" ] && cp "$img_dir/dtb" .
-    [ -f "$img_dir/dtbo.img" ] && cp "$img_dir/dtbo.img" .
+    if [ "$los_mode" = "1" ]; then
+        echo "  ℹ️  LOS 模式保留底包 dtb/dtbo，不拷贝 out/ 下的设备树"
+    else
+        [ -f "$img_dir/dtb" ] && cp "$img_dir/dtb" .
+        [ -f "$img_dir/dtbo.img" ] && cp "$img_dir/dtbo.img" .
+    fi
 
     # 显示 kernel 版本串（打包前最后确认，防 out/ 被别的构建污染刷错内核）
-    local _kver
+    local _kver _krel
     if file kernel | grep -q "gzip"; then
         _kver=$(zcat kernel 2>/dev/null | strings -a | grep -m1 "Linux version")
     else
         _kver=$(strings -a kernel | grep -m1 "Linux version")
     fi
     [ -n "$_kver" ] || abort "读不出内核版本串，Image 可能损坏 —— 重新编译"
+    _krel=$(cat "$KERNEL_DIR/out/include/config/kernel.release" 2>/dev/null)
+    [ -n "$_krel" ] || abort "读不到 out/include/config/kernel.release —— out/ 不完整，重新编译"
+    printf '%s\n' "$_kver" | grep -qF "$_krel" \
+        || abort "内核版本串与 kernel.release($_krel) 不一致 —— out/ 可能被旧构建污染"
     echo "🔍 kernel 版本: ${_kver:-未知}"
 
     # ========== ramdisk fstab / AVB 适配 ==========
     echo "🔍 检查 ramdisk：EROFS=${ENABLE_EROFS_FSTAB}，底包适配=${adapt_stock}"
-    if [ "$skyward_mode" = "0" ] && [ -f ramdisk.cpio ]; then
+    if [ "$skyward_mode" = "0" ] && [ "$los_mode" = "0" ] && [ -f ramdisk.cpio ]; then
         local rd_cpio="$PWD/ramdisk.cpio"
         local rd_tmp="$PWD/_rd_fix$$"
         local rd_ref="$PWD/_rd_ref$$"
@@ -472,33 +566,53 @@ pack_img() {
             [ -f "$_ff" ] && grep -q 'avb_keys=' "$_ff" && _need_avb=1
         done
         if [ "$_need_avb" = "1" ]; then
-            _missing=0
-            for _k in q r s; do
-                [ -s "$rd_tmp/first_stage_ramdisk/avb/${_k}-gsi.avbpubkey" ] || _missing=1
-            done
-            if [ "$_missing" = "1" ]; then
-                _keys=""
-                [ -s "$KERNEL_DIR/scripts/avb_keys/q-gsi.avbpubkey" ] && _keys="$KERNEL_DIR/scripts/avb_keys"
-                [ -z "$_keys" ] && [ -s "$boot_dir/avb_keys/q-gsi.avbpubkey" ] && _keys="$boot_dir/avb_keys"
-                if [ -n "$_keys" ]; then
+            # 公钥来源：scripts/avb_keys（q/r/s GSI + aosp-testkey）或 boot/avb_keys。
+            # aosp-testkey 是 LineageOS/AOSP test-keys GSI 的 AVB 公钥（RSA2048），
+            # DSU 装 Android 17 LineageOS 24 GSI 时必须能验过这把钥匙。
+            _keys=""
+            if ls "$KERNEL_DIR/scripts/avb_keys"/*.avbpubkey >/dev/null 2>&1; then
+                _keys="$KERNEL_DIR/scripts/avb_keys"
+            elif ls "$boot_dir/avb_keys"/*.avbpubkey >/dev/null 2>&1; then
+                _keys="$boot_dir/avb_keys"
+            fi
+            if [ -n "$_keys" ]; then
+                _missing=0
+                for _f in "$_keys"/*.avbpubkey; do
+                    _k=$(basename "$_f")
+                    [ -s "$rd_tmp/first_stage_ramdisk/avb/$_k" ] || _missing=1
+                done
+                if [ "$_missing" = "1" ]; then
                     mkdir -p "$rd_tmp/first_stage_ramdisk/avb"
                     cp -f "$_keys"/*.avbpubkey "$rd_tmp/first_stage_ramdisk/avb/" \
                         || abort "复制 AVB 公钥失败"
-                    for _k in q r s; do
-                        [ -s "$rd_tmp/first_stage_ramdisk/avb/${_k}-gsi.avbpubkey" ] \
-                            || abort "AVB 公钥不完整: ${_k}-gsi.avbpubkey"
-                    done
-                    _changed=1
-                    ok "已补 GSI AVB 公钥: $(ls -1 "$rd_tmp/first_stage_ramdisk/avb" | tr '\n' ' ')"
-                else
-                    warn "缺 GSI 公钥，改为从 fstab 移除 avb_keys="
-                    for _ff in "$rd_tmp"/first_stage_ramdisk/fstab.*; do
-                        [ -f "$_ff" ] || continue
-                        sed -i 's/,avb_keys=[^, ]*//g' "$_ff"
-                    done
-                    _need_avb=0
                     _changed=1
                 fi
+                for _f in "$_keys"/*.avbpubkey; do
+                    _k=$(basename "$_f")
+                    [ -s "$rd_tmp/first_stage_ramdisk/avb/$_k" ] \
+                        || abort "AVB 公钥不完整: $_k"
+                done
+
+                # 确保每条 avb_keys= 都引用全部公钥（erofs 行是注入时从 ext4 行
+                # 复制的，所以这一步必须放在 erofs 注入之后、变更比对之前）。
+                for _ff in "$rd_tmp"/first_stage_ramdisk/fstab.*; do
+                    [ -f "$_ff" ] || continue
+                    grep -q 'avb_keys=' "$_ff" || continue
+                    for _f in "$_keys"/*.avbpubkey; do
+                        _k=$(basename "$_f")
+                        add_avb_key_ref "$_ff" "$_k" \
+                            || abort "fstab avb_keys 追加失败: $_ff ($_k)"
+                    done
+                done
+                ok "AVB 公钥: $(ls -1 "$rd_tmp/first_stage_ramdisk/avb" | tr '\n' ' ')"
+            else
+                warn "缺 GSI 公钥，改为从 fstab 移除 avb_keys="
+                for _ff in "$rd_tmp"/first_stage_ramdisk/fstab.*; do
+                    [ -f "$_ff" ] || continue
+                    sed -i 's/,avb_keys=[^, ]*//g' "$_ff"
+                done
+                _need_avb=0
+                _changed=1
             fi
         fi
 
@@ -536,9 +650,10 @@ pack_img() {
             if [ "$_need_avb" = "1" ]; then
                 printf '%s\n' "$_entries" | grep -qxF 'first_stage_ramdisk/avb' \
                     || abort "新 ramdisk 缺少 first_stage_ramdisk/avb 目录条目"
-                for _k in q r s; do
-                    printf '%s\n' "$_entries" | grep -qxF "first_stage_ramdisk/avb/${_k}-gsi.avbpubkey" \
-                        || abort "新 ramdisk 缺少 ${_k}-gsi.avbpubkey"
+                for _f in "$_keys"/*.avbpubkey; do
+                    _k=$(basename "$_f")
+                    printf '%s\n' "$_entries" | grep -qxF "first_stage_ramdisk/avb/$_k" \
+                        || abort "新 ramdisk 缺少 $_k"
                 done
             fi
             mv -f "$rd_cpio.new" "$rd_cpio" || abort "替换 ramdisk.cpio 失败"
@@ -550,12 +665,19 @@ pack_img() {
 
     local tag="$EROFS_TAG"
     [ "$skyward_mode" = "1" ] && tag="skyward"
+    [ "$los_mode" = "1" ] && tag="lineage"
     local out="$RELEASE_DIR/boot-${tag}-${KERNEL_VERSION}-${ts}.img"
     ../magiskboot repack "$base_img" "$out" || abort "打包失败"
     [ -s "$out" ] || abort "打包产物不存在或为空: $out"
+    if [ "$los_mode" = "1" ]; then
+        _verify_los_repack "$base_img" "$out" \
+            || abort "LOS 产物复验失败：ramdisk/dtb/cmdline 未保持底包原样，拒绝产出"
+    fi
 
     if [ "$skyward_mode" = "1" ]; then
         ok "Skyward 模式：cmdline 保持底包的 androidboot.selinux=permissive"
+    elif [ "$los_mode" = "1" ]; then
+        ok "LOS 模式：cmdline 保持底包原样（不改 selinux / init_fatal_reboot_target）"
     else
         [ -f "$KERNEL_DIR/scripts/patch_boot_cmdline.py" ] \
             || abort "缺少 scripts/patch_boot_cmdline.py"
@@ -566,6 +688,109 @@ pack_img() {
     fi
     ok "boot.img: $out"
     cd "$boot_dir" && rm -rf "$tmp"
+}
+
+# ==================== LineageOS AnyKernel3 打包 ====================
+# 目标：chopin 的 LineageOS 23.2 移植（非官方）。AK3 在刷机时解包设备当前的
+# boot.img，只替换内核，ramdisk/dtb/cmdline 全部沿用 ROM 的 —— 和 LOS_BASE 模式
+# 的策略一致，但不需要提前拿到 ROM 的 boot.img，也不依赖 fastboot。
+AK3_DIR="$KERNEL_DIR/tools/AnyKernel3"
+
+ak3_fetch() {
+    [ -f "$AK3_DIR/tools/ak3-core.sh" ] && return 0
+    command -v curl >/dev/null 2>&1 || abort "缺少 curl"
+    command -v tar >/dev/null 2>&1 || abort "缺少 tar"
+
+    # 固定到 2026-10-27 的 master（osm0sis/AnyKernel3），避免刷机行为随上游漂移。
+    # 升级时改 AK3_REF（查询：https://api.github.com/repos/osm0sis/AnyKernel3/commits/master）。
+    local ak3_ref="${AK3_REF:-41f04bdb4ee30a44e429c2c1131d5e8bb32b15f1}"
+    local tmpd
+    tmpd=$(mktemp -d) || abort "mktemp 失败"
+    (
+        cd "$tmpd" || exit 1
+        curl -fsSL --retry 3 --max-time 180 -o ak3.tar.gz \
+            "https://codeload.github.com/osm0sis/AnyKernel3/tar.gz/${ak3_ref}" || exit 1
+        tar xzf ak3.tar.gz || exit 1
+        mkdir -p "$KERNEL_DIR/tools" || exit 1
+        rm -rf "$AK3_DIR"
+        mv "AnyKernel3-${ak3_ref}" "$AK3_DIR" || exit 1
+    ) || { rm -rf "$tmpd"; abort "AnyKernel3 下载/解包失败（也可手动放到 tools/AnyKernel3）"; }
+    rm -rf "$tmpd"
+    [ -f "$AK3_DIR/tools/ak3-core.sh" ] || abort "AnyKernel3 内容不完整: $AK3_DIR"
+}
+
+pack_ak3() {
+    local img_dir="$KERNEL_DIR/out/arch/arm64/boot"
+    local src_img="$img_dir/Image"
+    [ -s "$src_img" ] || abort "out/arch/arm64/boot/Image 不存在或为空 —— 先编译（菜单 1/2）"
+    command -v zip >/dev/null 2>&1 || abort "缺少 zip"
+    command -v unzip >/dev/null 2>&1 || abort "缺少 unzip"
+
+    # 与 pack_img 同款校验：out/ 被旧构建污染时，宁可 abort 也不产出错标包
+    local _kver _krel
+    _kver=$(strings -a "$src_img" | grep -m1 "Linux version")
+    [ -n "$_kver" ] || abort "读不出 Image 版本串 —— Image 可能损坏，重新编译"
+    _krel=$(cat "$KERNEL_DIR/out/include/config/kernel.release" 2>/dev/null)
+    [ -n "$_krel" ] || abort "读不到 out/include/config/kernel.release —— out/ 不完整"
+    printf '%s\n' "$_kver" | grep -qF "$_krel" \
+        || abort "Image 版本串与 kernel.release($_krel) 不一致 —— out/ 可能被旧构建污染"
+
+    ak3_fetch
+    # 清掉上一次打包残留，避免把旧 Image/dtb 打进新包
+    rm -f "$AK3_DIR"/Image "$AK3_DIR"/Image.gz "$AK3_DIR"/dtb "$AK3_DIR"/dtbo "$AK3_DIR"/dtbo.img
+
+    # LOS 的 boot 里已经带了 ROM 自己内核树编出的 dtb；只给 Image.gz，让 AK3
+    # 沿用设备上现有的 dtb。
+    gzip -9 -c "$src_img" > "$AK3_DIR/Image.gz" || abort "Image.gz 生成失败"
+    gzip -t "$AK3_DIR/Image.gz" || abort "Image.gz 校验失败"
+
+    # 与 seriaTvT/kernel-builder-chopin 同一套 AK3 入口：
+    # do.modules=0（vendor 无 .ko，驱动全内建）、PATCH_VBMETA_FLAG=auto（解锁
+    # 设备上处理 vbmeta 校验标志）、只做 split_boot + flash_boot。
+    cat > "$AK3_DIR/anykernel.sh" <<EOF
+properties() { '
+kernel.string=Chopin ${KERNEL_VERSION} LineageOS 23.2/24 kernel
+do.devicecheck=1
+device.name1=chopin
+do.modules=0
+do.systemless=1
+do.cleanup=1
+do.cleanuponabort=0
+'; }
+
+BLOCK=auto;
+IS_SLOT_DEVICE=auto;
+RAMDISK_COMPRESSION=auto;
+PATCH_VBMETA_FLAG=auto;
+
+. tools/ak3-core.sh;
+
+split_boot;
+flash_boot;
+EOF
+
+    local ts=$(date +%Y%m%d_%H%M%S)
+    local out="$RELEASE_DIR/AnyKernel3-chopin-los-${KERNEL_VERSION}-${ts}.zip"
+    ( cd "$AK3_DIR" && zip -q -r "$out" . ) || abort "AK3 打包失败"
+    [ -s "$out" ] || abort "AK3 产物不存在或为空: $out"
+    local listing
+    listing=$(unzip -l "$out") || abort "AK3 产物无法读取"
+    printf '%s\n' "$listing" | grep -q 'anykernel.sh' || abort "AK3 产物缺少 anykernel.sh"
+    printf '%s\n' "$listing" | grep -q 'Image.gz' || abort "AK3 产物缺少 Image.gz"
+    printf '%s\n' "$listing" | grep -q 'tools/ak3-core.sh' || abort "AK3 产物缺少 tools/ak3-core.sh"
+    ok "LOS AnyKernel3 刷入包: $out（刷入时沿用设备当前 boot 的 ramdisk/dtb）"
+}
+
+# 菜单 8 专用：必须先指定 LOS 原版 boot.img，避免误走 stock 适配模式
+pack_los_img() {
+    if [ -z "${LOS_BASE:-}" ]; then
+        if [ -n "${CHOPIN_NONINTERACTIVE:-}" ]; then
+            abort "菜单 8 需要 LOS_BASE=LineageOS 原版 boot.img 路径"
+        fi
+        read -r -p "LineageOS 原版 boot.img 路径: " LOS_BASE
+    fi
+    [ -n "${LOS_BASE:-}" ] || abort "未提供 LOS 原版 boot.img"
+    pack_img
 }
 
 # ==================== 一次性依赖安装 ====================
@@ -667,6 +892,7 @@ else
 
     echo ""
     echo "1) 编译+打包  2) 仅编译  3) 仅打包  4) 清理旧日志  5) 查看最近错误  6) 仅编 WLAN 模块"
+    echo "7) 打包 LOS AnyKernel3  8) 打包 LOS boot.img（需 LOS_BASE=原版 boot.img）"
     read -p "选择: " c
 fi
 
@@ -677,12 +903,14 @@ case $c in
     4) clean_logs ;;
     5) show_error ;;
     6) build_wlan_modules ;;
+    7) pack_ak3 ;;
+    8) pack_los_img ;;
     *) echo "无效选择" ;;
 esac
 
 echo ""
 echo "输出: $RELEASE_DIR"
-ls -lh "$RELEASE_DIR"/*.img 2>/dev/null
+ls -lh "$RELEASE_DIR"/*.img "$RELEASE_DIR"/*.zip 2>/dev/null
 
 # 显示日志文件
 echo ""

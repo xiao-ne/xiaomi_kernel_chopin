@@ -143,6 +143,9 @@ release/
 # Boot tools
 boot/
 
+# AnyKernel3 template (fetched on demand by build.sh menu 7)
+tools/AnyKernel3/
+
 # Build output
 out/
 
