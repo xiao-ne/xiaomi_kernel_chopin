@@ -484,6 +484,7 @@ CONFIG_IP6_NF_MATCH_HL=y
 CONFIG_IP6_NF_TARGET_HL=y
 CONFIG_NFC=y
 CONFIG_ZRAM_WRITEBACK=y
+CONFIG_MIUI_ZRAM_MEMORY_TRACKING=y
 CONFIG_USB_SWITCH_ET7480=y
 CONFIG_GPIO_TESTING_MODE=y
 CONFIG_SIMTRAY_STATUS=y
@@ -568,6 +569,10 @@ CONFIG_DEFAULT_FQ=y
 # HZ 回退到默认 250 (HZ300 与 A15 backport 组合疑似导致开机卡顿 ~5.5 分钟)
 # zram 压缩算法 lz4: 比默认 lzo 更快、swap 时 CPU 占用更低
 CONFIG_CRYPTO_LZ4=y
+# 优化批3(第15轮): zstd/lz4hc 后端编入, zram 默认压缩器换 zstd —— 压缩率约为 lz4 两倍,
+# MT6891 有算力余量; 运行时可经 /sys/block/zram0/comp_algorithm 切回 lz4 对比
+CONFIG_CRYPTO_ZSTD=y
+CONFIG_CRYPTO_LZ4HC=y
 
 # ===== 优化批2: IO调度(deadline) + Wi-Fi硬件GHASH =====
 # 传统队列默认 cfq(机械盘设计) -> deadline: zram swap/loop/dm 走此路径,
