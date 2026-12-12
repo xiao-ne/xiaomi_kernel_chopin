@@ -672,3 +672,15 @@ wdt_arch_reset: disable pwrap before wdt reset
 - **设备未连接**（`adb devices` 为空），运行期未测。本轮唯一行为变化是 MCIF/MDDP 从“被静默关掉”变为“按 defconfig 打开”，**首次刷入必须复测 Wi-Fi / 热点 / 投屏**；异常时删掉 `a2049683d` 里的两个 defconfig 行即可回到旧行为。
 - LOS 23.2/24 首次实机启动仍未做；DSU 安装会清数据，等用户确认。
 - 旧产物 `boot-universal-LOS1-...173806.img` / `AnyKernel3-...174101.zip` 保留（已实机验证过的版本），新产物用 190619/190822。
+
+### Skyward 上游核对（2026-12-12）
+
+- 上游：https://github.com/kirklin/skyward —— Rust 写的 Android recovery，支持解密、
+  安装/OTA、备份、WLAN、MTP、adb/fastbootd；README 说明它跑 stock 固件自带的驱动和服务。
+- **上游没有 chopin**：`Supported devices` 是 4 个已测试机型（nezha/ishtar/socrates/haotian）
+  + 18 个在建机型，没有 chopin；`devices/chopin.toml` 返回 404；v0.6.1 的 release
+  资产里也没有 chopin。
+- 因此 `build.sh` 的 `SKYWARD_BASE` 模式继续按“用现成的 chopin Skyward 镜像当底包、
+  只换内核”使用，不要等上游 chopin release。recovery 侧仍加载同源的
+  `wlan_drv_gen4m.ko` + `wmt_chrdev_wifi.ko`，vermagic 必须与内核一致
+  （本轮 LOS1 = `4.14.336-LOS1`）。
