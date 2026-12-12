@@ -1,4 +1,4 @@
-# chopin 内核功能变更记录（2026-10-24 → 2026-12-06）
+# chopin 内核功能变更记录（2026-10-24 → 2026-12-12）
 
 本文件按**功能线**而不是按提交时间罗列，方便回答「这个内核相对原厂/上游到底改了什么」。
 逐条 commit 用 `git log --oneline` 看；每项末尾标注对应提交与验证文档。
@@ -160,3 +160,20 @@ SUSFS v2.0.0 NON-GKI）。管理器 versionCode 必须 **≤ 33305**，否则管
 | `adb remount` | ROM 是 `user` 构建 + dm-verity，即使 adbd 已是 root 也不可用 |
 | 宽容模式下的 selinux_hide | 旧限制已随 2026-12-06 的 KSU 合并消失：现在的 `feature/selinux_hide.c` 不再有 "skip not enforcing" 早退，宽容模式下照常准备 fake status page 并挂 hook。实机复测待做 |
 | A17 DSU 首屏 | SurfaceFlinger 自我 abort（`sys_ptrace` 被拒导致 crash_dump64 无法产出 tombstone），permissive 救不了，需要补 A17 sepolicy |
+
+## 八、内存压缩与内存管理（第 15 轮起）
+
+### 第 15 轮：zram 压缩算法升级 zstd（2026-12-12）
+
+| 改动 | 说明 | 提交 |
+| --- | --- | --- |
+| zstd/lz4hc 后端编入 | 两个算法源码一直在树（`crypto/zstd.c`、`crypto/lz4hc.c`），但 `CONFIG_CRYPTO_ZSTD/LZ4HC` 从未打开，zram 只能用 lzo/lz4/deflate。同时开 `MIUI_ZRAM_MEMORY_TRACKING`（`/sys/block/zramX/` 页生命期统计，供 A/B 对比测量） | `ef0258377` |
+| zram 默认压缩器 lz4 → zstd | 压缩率约为 lz4 两倍（设备实测 lz4 基线 4.3:1：80MB→19.8MB），MT6891 有算力余量；lz4 仍编入可运行时切回 | `7d4e1d99c` |
+
+**实机事实（决定设计的两条）**：
+1. **vendor rc 会强制写 lz4**：`/vendor/etc/init/hw/init.mt6893.rc:140` 与 `init.ago.rc:4` 在 Mount_END `write /sys/block/zram0/comp_algorithm lz4`。vendor 分区刷 boot 改不了；4.14 的 zram 在 device 已初始化后改算法返回 `-EBUSY`，而 fstab（`fstab.enableswap` `zramsize=55%`）的 swap 挂载在 Mount_END 之前——**驱动默认值就是最终生效值**，实测 zstd 是否顶住见刷机验证。
+2. **VM 调参无需动**：vendor 已经把 `/proc/sys/vm/swappiness` 设为 **100**、`watermark_scale_factor=55`、`min_free_kbytes=10582`（全是 zram-first 的合理值），内核默认保持原样。
+3. **`MTK_GMO_RAM_OPTIMIZE` 评估后明确不开**：连锁 `select CC_OPTIMIZE_FOR_SIZE`（全内核 -Os）、悬空的 `select CRYPTO_LZ4K`（全树无实现）与 `MTK_ENABLE_AGO`，不是稳态改动，MIUI stock 亦未启用。
+4. zram 现状：8GB zram swap 在用（fstab 55% 但实机 disksize=100%，说明挂载后 MIUI 侧守护重配过）。
+
+**CPU 调度线（mainline uclamp 移植）**：进行中，见下方第 16 轮小节（随切片落地补齐）。
