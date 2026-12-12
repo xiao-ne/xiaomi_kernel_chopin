@@ -206,6 +206,60 @@ build_kernel() {
     ok "编译成功，BTF 已生成"
 }
 
+# ==================== WLAN 模块（recovery 加载用） ====================
+# 正常开机走内核内建的 WLAN 驱动；recovery 没有厂商启动序列，需要把
+# 驱动和它的字符设备作为 .ko 载入。CONFIG_MODVERSIONS=y 要求这些模块
+# 与内核同树同配置、同一次构建产出（CRC 来自同一份 Module.symvers），
+# 所以必须在 build_kernel 之后、同一个 out/ 里编。
+build_wlan_modules() {
+    echo "编译 WLAN 模块（recovery 加载用）..."
+    cd "$KERNEL_DIR" || abort "内核目录不存在"
+
+    local ko_chrdev="out/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.ko"
+    local ko_driver="out/drivers/misc/mediatek/connectivity/wlan/core/gen4m/wlan_drv_gen4m.ko"
+
+    [ -s out/Module.symvers ] \
+        || abort "out/Module.symvers 缺失 —— 先完整编译内核（菜单 2）再编模块"
+
+    # CC 必须作为 make 命令行参数传：Makefile 的 'CC = $(CROSS_COMPILE)gcc'
+    # 会覆盖环境变量，只有命令行优先级能压住（否则走 gcc 4.9 直接报 too old）
+    env ARCH=arm64 SUBARCH=arm64 \
+        CROSS_COMPILE="$CROSS_COMPILE_PATH" \
+        CROSS_COMPILE_ARM32="$CROSS_COMPILE_ARM32_PATH" \
+        make O=out -j"${JOBS:-$(nproc)}" \
+            CC="ccache clang-$CLANG_VERSION" KCFLAGS="-w" \
+            M=drivers/misc/mediatek/connectivity \
+            WLAN_DRV_MODULES=1 modules 2>&1 | tail -40
+    [ "${PIPESTATUS[0]}" -eq 0 ] || abort "WLAN 模块编译失败"
+
+    [ -s "$ko_chrdev" ] || abort "没有产物: $ko_chrdev"
+    [ -s "$ko_driver" ] || abort "没有产物: $ko_driver"
+
+    # vermagic 与本次内核必须一致，宁可报错也不产出加载不了的模块
+    local krel vermagic
+    krel=$(cat out/include/config/kernel.release 2>/dev/null) \
+        || abort "读不到 out/include/config/kernel.release"
+    vermagic=$(modinfo -F vermagic "$ko_driver" 2>/dev/null | awk '{print $1}')
+    [ "$vermagic" = "$krel" ] \
+        || abort "模块 vermagic($vermagic) 与内核($krel) 不一致"
+
+    local ko_dir="$RELEASE_DIR/wlan-modules"
+    rm -rf "$ko_dir"
+    mkdir -p "$ko_dir"
+    cp "$ko_chrdev" "$ko_driver" "$ko_dir/" || abort "复制 WLAN 模块失败"
+    # recovery 镜像体积：只去调试段，modversions/符号表必须保留
+    if command -v aarch64-linux-gnu-strip >/dev/null 2>&1; then
+        aarch64-linux-gnu-strip --strip-debug "$ko_dir"/*.ko \
+            || abort "strip WLAN 模块失败"
+        [ "$(modinfo -F vermagic "$ko_dir/wlan_drv_gen4m.ko" 2>/dev/null | awk '{print $1}')" = "$krel" ] \
+            || abort "strip 后 vermagic 变化"
+    else
+        warn "缺少 aarch64-linux-gnu-strip，保留调试段（recovery 镜像会变大）"
+    fi
+    printf 'wmt_chrdev_wifi.ko:\nwlan_drv_gen4m.ko: wmt_chrdev_wifi.ko\n' > "$ko_dir/modules.dep"
+    ok "WLAN 模块: $ko_dir ($(ls "$ko_dir" | tr '\n' ' ')) vermagic=$vermagic"
+}
+
 
 # ==================== EROFS fstab 检测与修复 ====================
 # 检查 ramdisk 中的 fstab 是否有 erofs 条目，没有就添加
@@ -611,16 +665,17 @@ else
     [ -n "$v" ] && KERNEL_VERSION="$v"
 
     echo ""
-    echo "1) 编译+打包  2) 仅编译  3) 仅打包  4) 清理旧日志  5) 查看最近错误"
+    echo "1) 编译+打包  2) 仅编译  3) 仅打包  4) 清理旧日志  5) 查看最近错误  6) 仅编 WLAN 模块"
     read -p "选择: " c
 fi
 
 case $c in
-    1) build_kernel && pack_img ;;
-    2) build_kernel ;;
+    1) build_kernel && build_wlan_modules && pack_img ;;
+    2) build_kernel && build_wlan_modules ;;
     3) pack_img ;;
     4) clean_logs ;;
     5) show_error ;;
+    6) build_wlan_modules ;;
     *) echo "无效选择" ;;
 esac
 
