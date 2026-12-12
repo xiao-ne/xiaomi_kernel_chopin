@@ -13,9 +13,6 @@ struct sched_param {
 
 /*
  * Extended scheduling parameters data structure.
-
-/*
- * Extended scheduling parameters data structure.
  *
  * This is needed because the original struct sched_param can not be
  * altered without introducing ABI issues with legacy applications
