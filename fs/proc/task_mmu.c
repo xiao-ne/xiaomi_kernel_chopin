@@ -438,6 +438,26 @@ done:
 
 static int show_map(struct seq_file *m, void *v)
 {
+#ifdef CONFIG_KSU_SUSFS_SUS_MAP
+	/* sus_map：把被标记的映射整行吞掉，让 umounted app 在
+	 * /proc/self/maps 里完全看不到这段映射。
+	 * 上游 susfs_add_sus_map() 只置了 AS_FLAGS_SUS_MAP 标志，
+	 * 这棵树里只有 pagemap / map_files / mem 三处消费它，
+	 * 而 maps 本身没有任何检查，所以这条功能原本是死的。
+	 */
+	{
+		struct vm_area_struct *vma = v;
+
+		if (vma->vm_file) {
+			struct inode *inode = file_inode(vma->vm_file);
+
+			if (inode->i_mapping &&
+			    test_bit(AS_FLAGS_SUS_MAP, &inode->i_mapping->flags) &&
+			    susfs_is_current_proc_umounted_app())
+				return 0;
+		}
+	}
+#endif
 	show_map_vma(m, v);
 	m_cache_vma(m, v);
 	return 0;

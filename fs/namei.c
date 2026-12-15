@@ -3950,8 +3950,7 @@ struct file *do_filp_open(int dfd, struct filename *pathname,
 		inode = file_inode(filp);
 		if (inode->i_mapping &&
 			unlikely(test_bit(AS_FLAGS_OPEN_REDIRECT, &inode->i_mapping->flags)) &&
-			current_uid().val < 2000)
-
+			susfs_is_current_proc_umounted_app())
 		{
 			fake_pathname = susfs_get_redirected_path(filp->f_inode->i_ino);
 			if (!IS_ERR(fake_pathname)) {

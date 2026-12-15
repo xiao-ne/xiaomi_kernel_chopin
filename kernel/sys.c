@@ -1286,6 +1286,10 @@ static int __init fake_uname_setup(char *str)
 }
 __setup("fake_uname_release=", fake_uname_setup);
 
+#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
+extern void susfs_spoof_uname(struct new_utsname *tmp);
+#endif
+
 SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)
 {
 	struct new_utsname tmp;
@@ -1313,6 +1317,14 @@ SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)
 			strncpy(tmp.release, fake, sizeof(tmp.release) - 1);
 			tmp.release[sizeof(tmp.release) - 1] = '\0';
 			pr_debug("fake uname: %s release=%s\n", current->comm, tmp.release);
+		} else {
+#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
+			/* SUSFS 全局伪造：只有用户态通过 prctl 设置过才生效。
+			 * bpfloader/netd 走上面的定向分支，保证 A17 的 bpf loader
+			 * 仍能解析到它需要的版本号。
+			 */
+			susfs_spoof_uname(&tmp);
+#endif
 		}
 	}
 
@@ -2483,7 +2495,7 @@ int __weak arch_prctl_spec_ctrl_set(struct task_struct *t, unsigned long which,
 }
 
 
-#ifdef CONFIG_KSU
+#if defined(CONFIG_KSU) && defined(CONFIG_KSU_SUSFS)
 extern int ksu_handle_susfs_prctl(int option, unsigned long arg2,
 				  unsigned long arg3, unsigned long arg4,
 				  unsigned long arg5);
@@ -2491,7 +2503,7 @@ extern int ksu_handle_susfs_prctl(int option, unsigned long arg2,
 SYSCALL_DEFINE5(prctl, int, option, unsigned long, arg2, unsigned long, arg3,
 		unsigned long, arg4, unsigned long, arg5)
 {
-#ifdef CONFIG_KSU
+#if defined(CONFIG_KSU) && defined(CONFIG_KSU_SUSFS)
 	if (ksu_handle_susfs_prctl(option, arg2, arg3, arg4, arg5))
 		return 0;
 #endif
