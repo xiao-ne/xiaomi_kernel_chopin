@@ -19,6 +19,8 @@
 #include <linux/mmzone.h>
 #include <linux/anon_inodes.h>
 #include <linux/file.h>
+#include <linux/mm.h>
+#include <linux/poll.h>
 #include <linux/license.h>
 #include <linux/filter.h>
 #include <linux/version.h>
@@ -390,6 +392,25 @@ static ssize_t bpf_dummy_write(struct file *filp, const char __user *buf,
 	return -EINVAL;
 }
 
+static void bpf_map_vma_open(struct vm_area_struct *vma)
+{
+	struct bpf_map *map = vma->vm_private_data;
+
+	bpf_map_inc(map, false);
+}
+
+static void bpf_map_vma_close(struct vm_area_struct *vma)
+{
+	struct bpf_map *map = vma->vm_private_data;
+
+	bpf_map_put(map);
+}
+
+static const struct vm_operations_struct bpf_map_default_vmops = {
+	.open		= bpf_map_vma_open,
+	.close		= bpf_map_vma_close,
+};
+
 static int bpf_map_mmap(struct file *filp, struct vm_area_struct *vma)
 {
 	struct bpf_map *map = filp->private_data;
@@ -401,9 +422,19 @@ static int bpf_map_mmap(struct file *filp, struct vm_area_struct *vma)
 	if (!(vma->vm_flags & VM_SHARED))
 		return -EINVAL;
 
+	/* 把 VMA 的生命周期钉到 map 上。否则用户先 close(fd) 再 munmap，
+	 * map 会在映射还活着的时候被 vunmap/vfree 掉，VMA 指向已释放对象。
+	 */
+	vma->vm_ops = &bpf_map_default_vmops;
+	vma->vm_private_data = map;
+
 	/* VFS 调用 ->mmap() 时 mmap_sem 已持有写锁，这里不能再加 */
 	err = map->ops->map_mmap(map, vma);
-	return err;
+	if (err)
+		return err;
+
+	bpf_map_inc(map, false);
+	return 0;
 }
 
 static unsigned int bpf_map_poll(struct file *filp,
@@ -412,7 +443,7 @@ static unsigned int bpf_map_poll(struct file *filp,
 	struct bpf_map *map = filp->private_data;
 
 	if (!map->ops->map_poll)
-		return 0;
+		return DEFAULT_POLLMASK;
 
 	return map->ops->map_poll(map, filp, pts);
 }

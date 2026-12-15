@@ -145,8 +145,13 @@ static struct bpf_map *ringbuf_map_alloc(union bpf_attr *attr)
 
 	bpf_map_init_from_attr(&rb_map->map, attr);
 
-	/* 4.14 的 memlock 计费在 map_create 里按 map->pages 统一做 */
-	rb_map->map.pages = round_up(attr->max_entries, PAGE_SIZE) >> PAGE_SHIFT;
+	/* 4.14 的 memlock 计费在 map_create 里按 map->pages 统一做。必须按实际
+	 * vmap 的页数算：元数据页（RINGBUF_PGOFF + RINGBUF_POS_PAGES）加上
+	 * 两份数据页映射。只算数据页会让记账少掉一半以上，RLIMIT_MEMLOCK
+	 * 就形同虚设了。
+	 */
+	rb_map->map.pages = RINGBUF_PGOFF + RINGBUF_POS_PAGES +
+		2 * (round_up(attr->max_entries, PAGE_SIZE) >> PAGE_SHIFT);
 
 	rb_map->rb = bpf_ringbuf_alloc(attr->max_entries, rb_map->map.numa_node);
 	if (IS_ERR(rb_map->rb)) {
@@ -161,6 +166,11 @@ static void bpf_ringbuf_free(struct bpf_ringbuf *rb)
 {
 	struct page **pages = rb->pages;
 	int i, nr_pages = rb->nr_pages;
+
+	/* 唤醒是挂在 irq_work 上的，队列里还可能有一次没跑完；它会在
+	 * bpf_ringbuf_notify() 里解引用 rb，而下面紧接着就 vunmap 了。
+	 */
+	irq_work_sync(&rb->work);
 
 	vunmap(rb);
 	for (i = 0; i < nr_pages; i++)

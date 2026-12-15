@@ -1967,6 +1967,10 @@ static void coerce_reg_to_size(struct bpf_reg_state *reg, int size)
  * if t==write && value_regno==-1, some unknown value is stored into memory
  * if t==read && value_regno==-1, don't care what we read from memory
  */
+static int check_mem_region_access(struct bpf_verifier_env *env, u32 regno,
+				   int off, int size, u32 mem_size,
+				   bool zero_size_allowed);
+
 static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regno,
 			    int off, int bpf_size, enum bpf_access_type t,
 			    int value_regno, bool strict_alignment_once)
@@ -2005,16 +2009,16 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 			verbose(env, "R%d leaks addr into mem\n", value_regno);
 			return -EACCES;
 		}
-		/* variable offset must also stay inside [0, mem_size] */
-		if (off < 0 || size <= 0 ||
-		    reg->smin_value < -off ||
-		    reg->umax_value > (s64)reg->mem_size - off - size) {
-			verbose(env, "invalid access to mem: off=%d size=%d mem_size=%u var=[%lld,%lld]\n",
-				off, size, reg->mem_size,
-				reg->smin_value, reg->umax_value);
-			return -EACCES;
-		}
-		if (t == BPF_READ && value_regno >= 0)
+		/* off is a fixed offset: __check_mem_access() bounds it with an
+		 * unsigned comparison, then the variable part is bounded on top
+		 * of that.  Do not hand-roll the arithmetic here: comparing a
+		 * u64 umax_value against a signed expression turns negative
+		 * (i.e. out of bounds) into a huge unsigned value and the test
+		 * silently passes.
+		 */
+		err = check_mem_region_access(env, regno, off, size,
+					      reg->mem_size, false);
+		if (!err && t == BPF_READ && value_regno >= 0)
 			mark_reg_unknown(env, regs, value_regno);
 
 	} else if (reg->type == PTR_TO_CTX) {
