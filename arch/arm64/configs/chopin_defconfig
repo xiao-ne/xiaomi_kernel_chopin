@@ -555,6 +555,7 @@ CONFIG_SECURITYFS=y
 # KernelSU Next
 CONFIG_KSU=y
 CONFIG_KSU_MANUAL_HOOK=y
+CONFIG_KSU_SUSFS=y
 
 # ===== 优化批1: 网络(BBR+fq) / 定时器(HZ300) / zram(lz4) =====
 # BBR 拥塞控制: 移动网络下吞吐/延迟更优; cubic 保留作 fallback

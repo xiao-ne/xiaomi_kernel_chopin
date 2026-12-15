@@ -68,11 +68,12 @@ ccflags-y += -Wno-error=format-extra-args
 
 ###############################################################################
 MODULE_NAME := conninfra
-ifeq ($(CONFIG_WLAN_DRV_BUILD_IN),y)
+# 父 Makefile 无论 WLAN_DRV_MODULES 是 0 还是 1，都只把 conninfra 放进 obj-y
+# （见 connectivity/Makefile 的 obj-y += $(PATH_TO_WMT_DRV)/）。这里必须跟着
+# 走 obj-y：kbuild 是按 obj-y 路径进来的，若本文件只给 obj-m，conninfra.o 在
+# Image 阶段和 modules 阶段都不会被编出来，adaptor/gen4m 加载时引用的
+# conninfra_* 就成了未知符号。
 obj-y += $(MODULE_NAME).o
-else
-obj-m += $(MODULE_NAME).o
-endif
 
 ###############################################################################
 # common_main
