@@ -3250,6 +3250,7 @@ static int check_helper_call(struct bpf_verifier_env *env, int func_id, int insn
 
 		mark_reg_known_zero(env, regs, BPF_REG_0);
 		regs[BPF_REG_0].type = PTR_TO_MEM_OR_NULL;
+		regs[BPF_REG_0].raw = 0;
 		regs[BPF_REG_0].mem_size = meta.mem_size;
 		id = acquire_reference_state(env, insn_idx);
 		if (id < 0)

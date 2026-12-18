@@ -1700,7 +1700,7 @@ static int exec_binprm(struct linux_binprm *bprm)
  * sys_execve() executes a new program.
  */
 
-#ifdef CONFIG_KSU_SUSFS
+#if defined(CONFIG_KSU_SUSFS) || defined(CONFIG_KSU_MANUAL_HOOK)
 extern bool ksu_execveat_hook __read_mostly;
 extern bool ksu_su_compat_enabled __read_mostly;
 extern bool susfs_is_sdcard_android_data_decrypted __read_mostly;
@@ -1738,17 +1738,7 @@ static int do_execveat_common(int fd, struct filename *filename,
 	if (likely(susfs_is_current_proc_umounted()) || !ksu_su_compat_enabled) {
 		goto orig_flow;
 	}
-#ifdef CONFIG_KSU_MANUAL_HOOK
-	/* 上面 MANUAL_HOOK 那段已经无条件跑过一遍 ksu_handle_execveat()，
-	 * 这里再跑一次会让 ksud_integration 把同一个 callback_head 重复
-	 * task_work_add() 到父进程，链表会自连。所以只保留 su_compat 这条
-	 * 分支：整段跳过会让传统 su 拿不到 root。
-	 */
-	if (!unlikely(ksu_execveat_hook || !susfs_is_sdcard_android_data_decrypted) &&
-	    __ksu_is_allow_uid_for_current(current_uid().val)) {
-		ksu_handle_execveat_sucompat(&fd, &filename, &argv, &envp, &flags);
-	}
-#else
+#ifndef CONFIG_KSU_MANUAL_HOOK
 	if (unlikely(ksu_execveat_hook || !susfs_is_sdcard_android_data_decrypted)) {
 		ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);
 	} else if ((__ksu_is_allow_uid_for_current(current_uid().val))) {

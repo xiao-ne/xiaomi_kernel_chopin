@@ -1390,6 +1390,36 @@ static int add_to_pagemap(unsigned long addr, pagemap_entry_t *pme,
 	return 0;
 }
 
+#ifdef CONFIG_KSU_SUSFS_SUS_MAP
+static bool susfs_pagemap_vma_hidden(struct vm_area_struct *vma)
+{
+	struct inode *inode;
+
+	if (!vma || !vma->vm_file)
+		return false;
+	inode = file_inode(vma->vm_file);
+	return inode->i_mapping &&
+	       unlikely(test_bit(AS_FLAGS_SUS_MAP, &inode->i_mapping->flags)) &&
+	       susfs_is_current_proc_umounted_app();
+}
+
+/* Emit a non-present entry for every page of a hidden VMA so that page
+ * indexes stay aligned while the real pfn/swap state is not disclosed. */
+static int pagemap_emit_zero(unsigned long addr, unsigned long end,
+			     struct pagemapread *pm)
+{
+	pagemap_entry_t pme = make_pme(0, 0);
+	int err = 0;
+
+	for (; addr < end; addr += PAGE_SIZE) {
+		err = add_to_pagemap(addr, &pme, pm);
+		if (err)
+			break;
+	}
+	return err;
+}
+#endif
+
 static int pagemap_pte_hole(unsigned long start, unsigned long end,
 				struct mm_walk *walk)
 {
@@ -1418,6 +1448,11 @@ static int pagemap_pte_hole(unsigned long start, unsigned long end,
 			break;
 
 		/* Addresses in the VMA. */
+#ifdef CONFIG_KSU_SUSFS_SUS_MAP
+		if (susfs_pagemap_vma_hidden(vma))
+			pme = make_pme(0, 0);
+		else
+#endif
 		if (vma->vm_flags & VM_SOFTDIRTY)
 			pme = make_pme(0, PM_SOFT_DIRTY);
 		for (; addr < min(end, vma->vm_end); addr += PAGE_SIZE) {
@@ -1477,6 +1512,11 @@ static int pagemap_pmd_range(pmd_t *pmdp, unsigned long addr, unsigned long end,
 	spinlock_t *ptl;
 	pte_t *pte, *orig_pte;
 	int err = 0;
+
+#ifdef CONFIG_KSU_SUSFS_SUS_MAP
+	if (susfs_pagemap_vma_hidden(vma))
+		return pagemap_emit_zero(addr, end, pm);
+#endif
 
 #ifdef CONFIG_TRANSPARENT_HUGEPAGE
 	ptl = pmd_trans_huge_lock(pmdp, vma);
@@ -1573,6 +1613,11 @@ static int pagemap_hugetlb_range(pte_t *ptep, unsigned long hmask,
 	int err = 0;
 	pte_t pte;
 
+#ifdef CONFIG_KSU_SUSFS_SUS_MAP
+	if (susfs_pagemap_vma_hidden(vma))
+		return pagemap_emit_zero(addr, end, pm);
+#endif
+
 	if (vma->vm_flags & VM_SOFTDIRTY)
 		flags |= PM_SOFT_DIRTY;
 
@@ -1645,9 +1690,6 @@ static ssize_t pagemap_read(struct file *file, char __user *buf,
 	unsigned long start_vaddr;
 	unsigned long end_vaddr;
 	int ret = 0, copied = 0;
-#ifdef CONFIG_KSU_SUSFS_SUS_MAP
-	struct vm_area_struct *vma;
-#endif
 
 	if (!mm || !mmget_not_zero(mm))
 		goto out;
@@ -1705,19 +1747,6 @@ static ssize_t pagemap_read(struct file *file, char __user *buf,
 			end = end_vaddr;
 		down_read(&mm->mmap_sem);
 		ret = walk_page_range(start_vaddr, end, &pagemap_walk);
-#ifdef CONFIG_KSU_SUSFS_SUS_MAP
-		vma = find_vma(mm, start_vaddr);
-		if (vma && vma->vm_file) {
-			struct inode *inode = file_inode(vma->vm_file);
-		if (inode->i_mapping &&
-			unlikely(test_bit(AS_FLAGS_SUS_MAP, &inode->i_mapping->flags) &&
-			susfs_is_current_proc_umounted_app()))
-			{
-				pm.show_pfn = false;
-				pm.buffer->pme = 0;
-			}
-		}
-#endif
 		up_read(&mm->mmap_sem);
 		start_vaddr = end;
 
