@@ -148,9 +148,11 @@ tools/AnyKernel3/
 
 # Build output
 out/
+/out-*/
 
 # Android 17 port: upstream reference trees and scratch artifacts
 /upstream/
+/BakaSU/
 *.bak
 *.bak414
 *.backup

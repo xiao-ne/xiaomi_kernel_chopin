@@ -1712,6 +1712,8 @@ extern int ksu_handle_execveat_sucompat(int *fd, struct filename **filename_ptr,
 #endif
 
 #ifdef CONFIG_KSU_MANUAL_HOOK
+extern int ksu_handle_execveat_ksud_only(int *fd, struct filename **filename_ptr,
+					 void *argv, void *envp, int *flags);
 extern long ksu_adb_root_handle_execve_kargs(const char *path, void *envp_p);
 #endif
 
@@ -1720,31 +1722,43 @@ static int do_execveat_common(int fd, struct filename *filename,
 			      struct user_arg_ptr envp,
 			      int flags)
 {
-#ifdef CONFIG_KSU_MANUAL_HOOK
-	ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);
-	if (!IS_ERR_OR_NULL(filename))
-		ksu_adb_root_handle_execve_kargs(filename->name, &envp.ptr.native);
-#endif
-
 	char *pathbuf = NULL;
 	struct linux_binprm *bprm;
 	struct file *file;
 	struct files_struct *displaced;
 	int retval;
 
+#ifdef CONFIG_KSU_MANUAL_HOOK
+	/* 只调用 ksud 集成部分：su 兼容路径在下面的 SUSFS 门控之后执行。 */
+	ksu_handle_execveat_ksud_only(&fd, &filename, &argv, &envp, &flags);
+	if (!IS_ERR_OR_NULL(filename))
+		ksu_adb_root_handle_execve_kargs(filename->name, &envp.ptr.native);
+#endif
+
 	if (IS_ERR(filename))
 		return PTR_ERR(filename);
 #ifdef CONFIG_KSU_SUSFS
+	/* umounted App（非 root 授权应用 / isolated 进程）不应用 su 兼容注入；
+	 * 关闭 su_compat 时也直接跳过。 */
 	if (likely(susfs_is_current_proc_umounted()) || !ksu_su_compat_enabled) {
 		goto orig_flow;
 	}
-#ifndef CONFIG_KSU_MANUAL_HOOK
+#endif
+#ifdef CONFIG_KSU_MANUAL_HOOK
+	/* ksud 集成已在函数开头无条件执行，这里只按门控后的结果跑 su 兼容。
+	 * 此前直接把整段 ksu_handle_execveat() 放在函数开头，会绕过上面的
+	 * SUSFS 门控，也会让 ksud_integration 重复 task_work_add。 */
+	if (__ksu_is_allow_uid_for_current(current_uid().val)) {
+		ksu_handle_execveat_sucompat(&fd, &filename, &argv, &envp, &flags);
+	}
+#elif defined(CONFIG_KSU_SUSFS)
 	if (unlikely(ksu_execveat_hook || !susfs_is_sdcard_android_data_decrypted)) {
 		ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);
 	} else if ((__ksu_is_allow_uid_for_current(current_uid().val))) {
 		ksu_handle_execveat_sucompat(&fd, &filename, &argv, &envp, &flags);
 	}
 #endif
+#ifdef CONFIG_KSU_SUSFS
 orig_flow:
 #endif
 

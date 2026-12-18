@@ -47,6 +47,13 @@ bool susfs_starts_with(const char *str, const char *prefix) {
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 static DEFINE_SPINLOCK(susfs_spin_lock_sus_path);
 static LIST_HEAD(LH_SUS_PATH_LOOP);
+/* Re-flag paths added via ADD_SUS_PATH_LOOP periodically: their inodes can be
+ * recreated by FUSE/overlayfs after the first call (and a path may not exist
+ * yet when the command is received). The work only re-arms itself while the
+ * list is non-empty. */
+#define SUSFS_SUS_PATH_LOOP_INTERVAL	(5 * HZ)
+static void susfs_sus_path_loop_work(struct work_struct *work);
+static DECLARE_DELAYED_WORK(susfs_sus_path_loop_dwork, susfs_sus_path_loop_work);
 #ifndef FUSE_SUPER_MAGIC
 #define FUSE_SUPER_MAGIC 0x65735546
 #endif
@@ -158,6 +165,7 @@ void susfs_add_sus_path_loop(void __user **user_info) {
 	spin_lock(&susfs_spin_lock_sus_path);
 	list_add_tail(&new_list->list, &LH_SUS_PATH_LOOP);
 	spin_unlock(&susfs_spin_lock_sus_path);
+	queue_delayed_work(system_long_wq, &susfs_sus_path_loop_dwork, 0);
 	SUSFS_LOGI("target_ino: '%lu', target_pathname: '%s', i_uid: '%u', is successfully added to LH_SUS_PATH_LOOP\n",
 				new_list->info.target_ino, new_list->target_pathname, new_list->info.i_uid);
 	info.err = 0;
@@ -173,32 +181,68 @@ void susfs_run_sus_path_loop(void) {
 	struct path path;
 	struct inode *inode;
 	struct fuse_inode *fi = NULL;
+	char target_pathname[SUSFS_MAX_LEN_PATHNAME];
 
-	list_for_each_entry(cursor, &LH_SUS_PATH_LOOP, list) {
-		if (*cursor->target_pathname != '\0' &&
-			!kern_path(cursor->target_pathname, 0, &path))
-		{
-			inode = d_backing_inode(path.dentry);
-			if (!inode || !inode->i_mapping) {
-				SUSFS_LOGE("inode || inode->i_mapping is NULL\n");
+	for (;;) {
+		/* Entries are only added, never removed, so a cursor stays
+		 * valid across the unlock below. Copy the path while holding
+		 * the lock; kern_path() may sleep and must run unlocked. */
+		spin_lock(&susfs_spin_lock_sus_path);
+		if (!cursor) {
+			if (list_empty(&LH_SUS_PATH_LOOP)) {
+				spin_unlock(&susfs_spin_lock_sus_path);
+				break;
+			}
+			cursor = list_first_entry(&LH_SUS_PATH_LOOP,
+						  struct st_susfs_sus_path_list,
+						  list);
+		} else if (list_is_last(&cursor->list, &LH_SUS_PATH_LOOP)) {
+			spin_unlock(&susfs_spin_lock_sus_path);
+			break;
+		} else {
+			cursor = list_next_entry(cursor, list);
+		}
+		strscpy(target_pathname, cursor->target_pathname,
+			sizeof(target_pathname));
+		spin_unlock(&susfs_spin_lock_sus_path);
+
+		if (*target_pathname == '\0' ||
+		    kern_path(target_pathname, 0, &path))
+			continue;
+		inode = d_backing_inode(path.dentry);
+		if (!inode || !inode->i_mapping) {
+			SUSFS_LOGE("inode || inode->i_mapping is NULL\n");
+			path_put(&path);
+			continue;
+		}
+		if (inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {
+			fi = get_fuse_inode(inode);
+			if (!fi || !fi->inode.i_mapping) {
+				SUSFS_LOGE("fi || fi->inode.i_mapping is NULL\n");
 				path_put(&path);
 				continue;
 			}
-			if (inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {
-				fi = get_fuse_inode(inode);
-				if (!fi || !fi->inode.i_mapping) {
-					SUSFS_LOGE("fi || fi->inode.i_mapping is NULL\n");
-					path_put(&path);
-					continue;
-				}
-				set_bit(AS_FLAGS_SUS_PATH, &fi->inode.i_mapping->flags);
-			} else {
-				set_bit(AS_FLAGS_SUS_PATH, &inode->i_mapping->flags);
-			}
-			SUSFS_LOGI("re-flag AS_FLAGS_SUS_PATH on path '%s'\n", cursor->target_pathname);
-			path_put(&path);
+			set_bit(AS_FLAGS_SUS_PATH, &fi->inode.i_mapping->flags);
+		} else {
+			set_bit(AS_FLAGS_SUS_PATH, &inode->i_mapping->flags);
 		}
+		SUSFS_LOGI("re-flag AS_FLAGS_SUS_PATH on path '%s'\n", target_pathname);
+		path_put(&path);
 	}
+}
+
+static void susfs_sus_path_loop_work(struct work_struct *work)
+{
+	bool more;
+
+	susfs_run_sus_path_loop();
+
+	spin_lock(&susfs_spin_lock_sus_path);
+	more = !list_empty(&LH_SUS_PATH_LOOP);
+	spin_unlock(&susfs_spin_lock_sus_path);
+	if (more)
+		queue_delayed_work(system_long_wq, &susfs_sus_path_loop_dwork,
+				   SUSFS_SUS_PATH_LOOP_INTERVAL);
 }
 
 static inline bool is_i_uid_not_allowed(uid_t i_uid) {
