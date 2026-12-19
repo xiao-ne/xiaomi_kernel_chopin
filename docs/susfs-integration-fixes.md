@@ -71,19 +71,21 @@ make O=out -j4 CC="ccache clang-14" KCFLAGS="-w" \
 
 - 产物：`out/arch/arm64/boot/Image`（`4.14.336-Clang14-SUSFS #5 SMP PREEMPT Sat Dec 19 19:55:10 CST 2026`，45,373,456 B）；`out/vmlinux` 含 `.BTF`；`out/drivers/kernelsu/kernel/preinit/runner.elf` 存在（preinit enabled）；KSU 报 33355 / `v3.4.0-legacy`；`out/System.map` 含 `ksu_handle_execveat_ksud_only` 等新符号。
 - 打包：`镜像与固件/HyperOS-V816/repack_hyperos.py` 以 `boot_a_backup_20261212.img` 为模板，产出 `MY-Chopin-A17-c14-SUSFS-v4.img`（128 MiB，sha256 `5dfa73380f440596d81e25b22c70b9b1be4f395d229a9e6c6bba2a82e127ba1d`）。独立校验：kernel gzip 解压 45,373,456 B、ramdisk 40,914,021 B、dtb 201,848 B，AVB footer 在尾部。
+- **2026-12-19 已刷入 `boot_a` 并验证**：`fastboot flash boot_a` 成功（8.06 s），重启约 24 s 后 `sys.boot_completed=1`；`uname -r` = `4.14.336-Clang14-SUSFS`；`boot_a` 回读 sha256 = `5dfa7338…`（与镜像一致）；KSU `ksud debug info` 报 `33355 / uapi 5 / built-in`；SUSFS 版本与 9 项特性齐全。
+- **SUSFS 功能实测（2026-12-19，v4）**：`set_uname`（app/root 均读到伪造串，`default` 可恢复）、`sus_path`（app 隐藏后 ENOENT，root 仍可读）、`open_redirect`（app 读 DECOY，root 读 REAL）、`sus_map`（app 看不到映射，root 可见）、`kstat`（app 读到 size=12345，root 读真实 11）、`set_cmdline`（root 读到伪造串）全部通过；测试后已重启清空内存规则。
 
 ## 5. 尚未验证 / 已知风险
 
-- **v4 尚未刷入**；设备 `boot_a` 仍为 v3 镜像（sha256 `6ec9c217…`）。
-- **`TIF_PROC_UMOUNTED` 没有清除路径**：只在 setresuid 设置。如果某个 App 启动时是普通 app（已打标），之后在管理器被授予 root 而进程没有重启，它的 `su` 仍会被 execve 门控跳过。刷 v4 后需要分别验证「先授权再启动」和「运行中授权后重启 App」两种场景；普通未授权 App 的 SUSFS 隐藏需回归。
+- v4 已刷入并完成上述基础/功能验证（2026-12-19）；设备 `boot_a` 为 v4 镜像（sha256 `5dfa7338…`）。
+- **`TIF_PROC_UMOUNTED` 没有清除路径**：只在 setresuid 设置。如果某个 App 启动时是普通 app（已打标），之后在管理器被授予 root 而进程没有重启，它的 `su` 仍会被 execve 门控跳过。普通 App（uid 10999 经 `assu`）的隐藏路径已在 v4 上验证；但「已授权 root 的 App 运行中授权、不重启仍 `su`」这一边界尚未用真实管理器授权流程复测，下次授权时留意。
 - 自定义 non-root profile 若把 `umount_modules` 显式设为 false，该 App 不会被隐藏（策略预期，不是 bug）。
 - `hide_mnts` / `avc_spoof` 仍需装 KSU 模块 / 真实 sus 挂载后复测。
 - `sus_path_loop` 的 5 秒周期 work 会在列表非空时常驻唤醒；开 `enable_log=1` 时每 5 秒会刷日志，长期功耗与日志量需观察。
 - `sched_setattr()` 的 clamp 是「先校验 → `__sched_setscheduler()` → 再持锁应用」，并发修改 clamp 的极端情况下可能出现策略已改而 clamp 应用返回 `-EINVAL` 的半应用窗口；需压测/实机关注。
 
-## 6. 设备巡检基线（2026-12-19 检查时）
+## 6. 设备巡检基线（2026-12-19 刷入 v4 后）
 
-- 运行中：`4.14.336-Clang14-SUSFS #8 SMP PREEMPT Sun Dec 13 18:46:14 CST 2026`，`boot_a` sha256 `6ec9c217…`；`sys.boot_completed=1`，SELinux Enforcing，`su` 为 `u:r:ksu:s0`。
-- KSU：`ksud debug info` → `version: 35236, uapi_version: 5, runtime_mode: built-in`；管理器 `com.rifsxd.ksunext` v3.4.2（33355）。
+- 运行中：`4.14.336-Clang14-SUSFS #5 SMP PREEMPT Sat Dec 19 19:55:10 CST 2026`，`boot_a` sha256 `5dfa7338…`；`sys.boot_completed=1`，SELinux Enforcing，`su` 为 `u:r:ksu:s0`。
+- KSU：`ksud debug info` → `version: 33355, uapi_version: 5, runtime_mode: built-in`；管理器 `com.rifsxd.ksunext` v3.4.2（33355）。
 - SUSFS：`v2.0.0`，9 个特性已启用。
-- 稳定性：dmesg 无 `WARNING|BUG|Oops|Call trace|panic`，无 hung task / soft lockup / RCU stall，无 F2FS/ext4/I/O error；pstore 只有一次主动 reboot 记录；uptime 3 天 22 小时。
+- 稳定性：每次启动 dmesg 有 12 条厂商/配置既有 warning（tee sysfs 重名、`param_sysfs_init`、cfg80211 空 `db.txt`、`/proc/mtk_usb` 重名、充电 i2c 路径的 `rcu_note_context_switch`），`tainted=516`（v3 启动时同样带 W taint）；无 Oops/panic、无 hung task / soft lockup / RCU stall、无 F2FS/ext4/I/O error。

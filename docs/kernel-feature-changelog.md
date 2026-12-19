@@ -170,7 +170,7 @@ A17 的 netd / 系统组件依赖一批 4.14 没有的 BPF 能力，缺一个就
 | 宽容模式下的 selinux_hide | 旧限制已随 2026-12-06 的 KSU 合并消失：现在的 `feature/selinux_hide.c` 不再有 "skip not enforcing" 早退，宽容模式下照常准备 fake status page 并挂 hook。实机复测待做 |
 | A17 DSU 首屏 | SurfaceFlinger 自我 abort（`sys_ptrace` 被拒导致 crash_dump64 无法产出 tombstone），permissive 救不了，需要补 A17 sepolicy |
 
-> 设备状态（2026-12-19）：仍在跑 2026-12-13 的 v3 镜像（`4.14.336-Clang14-SUSFS #8`）；2026-12-16/12-18 的修复已编译进 `out/` 并打成 v4 镜像（`MY-Chopin-A17-c14-SUSFS-v4.img`，sha256 `5dfa7338…`），尚未刷入验证。
+> 设备状态（2026-12-19）：已刷入 v4 镜像 `MY-Chopin-A17-c14-SUSFS-v4.img`（sha256 `5dfa7338…`，`4.14.336-Clang14-SUSFS #5`）；开机、KSU 33355、SUSFS 六项功能与普通 App 隐藏实测通过，详见 `docs/susfs-integration-fixes.md`。
 
 ## 八、内存压缩与内存管理（第 15 轮起）
 
