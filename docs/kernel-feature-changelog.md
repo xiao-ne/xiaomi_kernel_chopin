@@ -1,4 +1,4 @@
-# chopin 内核功能变更记录（2026-10-24 → 2026-12-12）
+# chopin 内核功能变更记录（2026-10-24 → 2026-12-18）
 
 本文件按**功能线**而不是按提交时间罗列，方便回答「这个内核相对原厂/上游到底改了什么」。
 逐条 commit 用 `git log --oneline` 看；每项末尾标注对应提交与验证文档。
@@ -45,8 +45,7 @@ A17 的 netd / 系统组件依赖一批 4.14 没有的 BPF 能力，缺一个就
 
 ## 三、KernelSU-Next 接入
 
-引擎 `v3.4.0-legacy`（versionCode 33305、UAPI 4、`CONFIG_KSU_MANUAL_HOOK=y`、
-SUSFS v2.0.0 NON-GKI）。管理器 versionCode 必须 **≤ 33305**，否则管理器进只读态。
+引擎 `v3.4.0-legacy`（build.sh 固定上报 versionCode **33355** / tag `v3.4.0-legacy`、UAPI **5**、`CONFIG_KSU_MANUAL_HOOK=y`、SUSFS v2.0.0 NON-GKI）。管理器 versionCode 需 **≤ 内核上报值 33355**（当前管理器 v3.4.2 = 33355）。早期 33305 / UAPI 4 的表述已过时。
 
 | 改动 | 说明 | 提交 |
 | --- | --- | --- |
@@ -56,6 +55,14 @@ SUSFS v2.0.0 NON-GKI）。管理器 versionCode 必须 **≤ 33305**，否则管
 | **ADB Root 在 manual-hook 内核上可用** | 原实现只有 kprobes / ≥4.17 syscall-table 两条调用点，本内核两条都不成立 → 开关是死代码。补 `ksu_adb_root_handle_execve_kargs()` 并在 `fs/exec.c` 的 manual-hook 分支调用，靠 `LD_PRELOAD=libadbroot.so` 让 adbd 以 root 运行 | `a6dcb2aaf` → `docs/ksu-feature-audit.md` |
 
 管理器侧功能审计（哪些开关有效、哪些是内核不支持）见 `docs/ksu-feature-audit.md`。
+
+### SUSFS 集成修复（2026-12-13 ~ 2026-12-18）
+
+- **2026-12-13**：修复四处接入缺陷（`ksu_handle_setresuid()` 末尾打 `TIF_PROC_UMOUNTED`、`newuname()` else 分支调 `susfs_spoof_uname()`、`do_filp_open()` 改用 `susfs_is_current_proc_umounted_app()`、`show_map()` 跳过 `AS_FLAGS_SUS_MAP`），在 v3 镜像上实测 SUSFS 六项核心功能通过；细节见 `文档与补丁/SUSFS完整功能修复-2026-12-13.md`。
+- **2026-12-16**（`d121e4774`..`4db279af9`，6 个提交）：build preinit/UAPI 头/交叉前缀、BPF 越界与 ringbuf 竞态、`CONFIG_KSU_SUSFS=y` 与 conninfra obj-y / cmdline 同名参数、execve 去重、susfs 路径字段 NUL 与 kzalloc、uname/redirect/sus_map/umounted 补齐。
+- **2026-12-18**（`a1f6669b7`、`c25c42684`，子模块 `cbe232f9`）：调度 KEEP_PARAMS/uclamp 修复、open_redirect 加锁、SUS_KSTAT 未命中回落、SUS_MAP 逐 VMA 隐藏、BPF verifier `mem_size` 并入 union；接通 `sus_path_loop` 周期 re-flag；MANUAL_HOOK 下 execve 拆成 `ksud_only` + 门控后的 sucompat；`TIF_PROC_UMOUNTED` 只给 isolated 与 `ksu_uid_should_umount()` 的非 root 授权 App。
+
+完整清单、每项根因与验证状态见 `docs/susfs-integration-fixes.md`。
 
 ## 四、关机路径与重启目标
 
@@ -150,7 +157,7 @@ SUSFS v2.0.0 NON-GKI）。管理器 versionCode 必须 **≤ 33305**，否则管
 - 判 fastbootd vs LK：`fastboot getvar is-userspace`（`yes` = fastbootd）与 `getvar version-bootloader`（LK 有版本号，fastbootd 报 `unknown`）。
 - **设备管理器正常但 `adb devices` 空 → 先查有没有第二个 adb server**（`Get-CimInstance Win32_Process -Filter "Name='adb.exe'"`），别折腾驱动。
 - **重启没到预期目标，先翻 `/sys/fs/pstore/`**：`dmesg-ramoops-*` 里有 `Oops#1`/`Panic#2` 就说明关机时内核崩了，reboot reason 必然丢失。`console-ramoops` 会截断到 256KB，完整栈常常只在 `dmesg-ramoops-*`。
-- 编译只能用 `build.sh`：菜单 `2` 仅编译、`3` 仅打包（菜单 3 不改 `LOCALVERSION`，版本串保持上次的）。自拼 `make` 会因 `CONFIG_CROSS_COMPILE` 与 kconfig 交互而失败。
+- 编译优先用 `build.sh`：菜单 `2` 仅编译、`3` 仅打包（菜单 3 不改 `LOCALVERSION`，版本串保持上次的）。注意 `build_kernel()` 每次会 `make mrproper && rm -rf out/` 全量重编；要保留已有 `out/` 做增量时，按 `build.sh` 的同款环境变量手动 `make O=out ...`（`ARCH/SUBARCH/CROSS_COMPILE/CROSS_COMPILE_ARM32/CLANG_TRIPLE` 与 `KSU_VERSION_OVERRIDE=33355 KSU_VERSION_TAG_OVERRIDE=v3.4.0-legacy` 必须一致）。
 - PowerShell 会把 `|`、`"` 当自己的语法：检查脚本一律写成 **LF 结尾**的文件，用 `su -c 'sh /data/local/tmp/x.sh'` 跑；`Out-File -Encoding ASCII` 会写 CRLF 导致 `exit: bad number: 0\r`。
 
 ## 七、当前已知限制
@@ -162,6 +169,8 @@ SUSFS v2.0.0 NON-GKI）。管理器 versionCode 必须 **≤ 33305**，否则管
 | `adb remount` | ROM 是 `user` 构建 + dm-verity，即使 adbd 已是 root 也不可用 |
 | 宽容模式下的 selinux_hide | 旧限制已随 2026-12-06 的 KSU 合并消失：现在的 `feature/selinux_hide.c` 不再有 "skip not enforcing" 早退，宽容模式下照常准备 fake status page 并挂 hook。实机复测待做 |
 | A17 DSU 首屏 | SurfaceFlinger 自我 abort（`sys_ptrace` 被拒导致 crash_dump64 无法产出 tombstone），permissive 救不了，需要补 A17 sepolicy |
+
+> 设备状态（2026-12-19）：仍在跑 2026-12-13 的 v3 镜像（`4.14.336-Clang14-SUSFS #8`）；2026-12-16/12-18 的修复已编译进 `out/` 并打成 v4 镜像（`MY-Chopin-A17-c14-SUSFS-v4.img`，sha256 `5dfa7338…`），尚未刷入验证。
 
 ## 八、内存压缩与内存管理（第 15 轮起）
 
@@ -214,7 +223,8 @@ WLAN `plat_priv.c:97` 现役调用）、`cpu.uclamp.*` cgroup 接口（非 SCHED
 | --- | --- | --- |
 | uapi 扩展 | `struct sched_attr` 增 `sched_util_{min,max}`（`SCHED_ATTR_SIZE_VER1`=56）；flag 编号对齐 mainline v5.3：`KEEP_POLICY=0x08 / KEEP_PARAMS=0x10 / UTIL_CLAMP_MIN=0x20 / UTIL_CLAMP_MAX=0x40`。`DL_OVERRUN(0x04)` 有意不定义（4.14 deadline 核心无法投递 overrun） | `c8599bfe3` |
 | sched_setattr 接线 | min>max / >1024 上游校验前置（拒绝时任务完全不动）；跨用户目标要求 CAP_SYS_NICE（自钳制免费）；只应用带 flag 的钳制——**不带 flag 的钳制保持原值**，policy-only 调用不会碰 FPSGO/schedtune 的既有 boost | `c8599bfe3` |
-| KEEP 语义 | `KEEP_POLICY`→SETPARAM_POLICY 保留现行 policy；`KEEP_PARAMS` 跳过 nice/priority/deadline 写入，并从 no-change 判定中排除（keep-all 调用不再引发无谓的 dequeue/enqueue） | `c8599bfe3` |
+| KEEP 语义 | `KEEP_POLICY`→SETPARAM_POLICY 保留现行 policy；`KEEP_PARAMS` 按 mainline 做法在 `sched_setattr()` 入口用 `get_params()` 把任务现行 nice/RT priority/deadline 回填进 `struct sched_attr` 后走常规校验与应用（不再提前 return，改策略时 `p->policy` 能正确更新）；clamp 按实际 flag 校验，min/max 同设时在同一把 `uclamp_mutex` 内一次性校验并应用 | `c8599bfe3` + `a1f6669b7` |
+| OPP 容量表越界 | `system_opp_count()` 返回 0 时 `tbl[count - 1]` 越界写，改为 `count <= 0` 直接返回 | `a1f6669b7` |
 | getattr 回读 | VER1 尺寸的调用者能读到任务请求的钳制值（VER0 老用户空间不受影响） | `c8599bfe3` |
 | 引擎未动 | clamp-group/schedtune/`uclamp_task_effective_util` 全部原样——perfserv、FPSGO、`cpu.uclamp.*`、sysctl 四条既有路径零感知 | `c8599bfe3` |
 
