@@ -59,7 +59,7 @@ jobs:
           CHOPIN_NONINTERACTIVE: '1'
           # 内核里只留 conninfra，WLAN 驱动与它的字符设备走模块，
           # 由 recovery 开启 WLAN 时加载（和手机自己 Android 的形态一致）。
-          WLAN_DRV_MODULES: '1'
+          WLAN_DRV_MODULES: '0'
           CHOPIN_SKIP_SETUP: '1'
           CHOPIN_MODE: '2'
           CHOPIN_VERSION: ${{ inputs.localversion }}
@@ -83,6 +83,7 @@ jobs:
           pahole --version
 
       - name: 编译 WLAN 模块（recovery 起来后再加载）
+        if: false
         env:
           CLANG_VERSION: '14'
         run: |
